@@ -53,6 +53,7 @@ library "msvcrt.dll"
   fn c_pipe(files: int, size: int32, mode: int32) -> int32 = "_pipe"
   fn c_about(file: int32, out: bytes) -> int32 = "_fstat64"
   fn c_path_info(path: bytes, out: bytes) -> int32 = "_wstat64"
+  fn c_chmod(path: bytes, mode: int32) -> int32 = "_wchmod"
   fn c_access(path: bytes, mode: int32) -> int32 = "_waccess"
   fn c_mkdir(path: bytes) -> int32 = "_wmkdir"
   fn c_unlink(path: bytes) -> int32 = "_wunlink"
@@ -81,15 +82,15 @@ const its_first_value = 104
 const its_entry = 112
 const its_env = 120  # the guest's `envp`
 const its_env_block = 128  # owned copy after setenv, distinct from the initial stack
-const its_stubs = 256
-const its_imports = 1024
+const its_stubs = 384
+const its_imports = 1152
 const import_size = 16
 
 # The one socket there is: the log of Android. No file of Windows' C library gets such a high number.
 const log_socket = 1048576
 const log_path = "/dev/socket/logdw"
 
-const known_imports = "malloc calloc realloc free memcpy memmove memset strlen arc4random_buf __errno __errno_location write read close clock_gettime exit _exit pthread_attr_init pthread_attr_setstacksize pthread_create __android_log_write socket connect send sendto __system_property_get getenv setenv memcmp nanosleep bsearch strerror mkdir mkdirat open open64 openat openat64 stat stat64 fstat fstat64 fstatat fstatat64 unlink unlinkat rmdir getpid uname dlopen mmap munmap mprotect madvise wmemset ANativeWindow_lock ANativeWindow_unlockAndPost access realpath readlink rename renameat ALooper_prepare ALooper_addFd ALooper_removeFd ALooper_pollOnce AConfiguration_new AConfiguration_fromAssetManager AConfiguration_getDensity AConfiguration_getUiModeNight AConfiguration_getLanguage AConfiguration_getCountry ANativeWindow_getWidth ANativeWindow_getHeight ANativeWindow_setBuffersGeometry AConfiguration_delete"
+const known_imports = "malloc calloc realloc free memcpy memmove memset strlen arc4random_buf __errno __errno_location write read close clock_gettime exit _exit pthread_attr_init pthread_attr_setstacksize pthread_create __android_log_write socket connect send sendto __system_property_get getenv setenv memcmp nanosleep bsearch strerror mkdir mkdirat open open64 openat openat64 stat stat64 fstat fstat64 fstatat fstatat64 unlink unlinkat rmdir getpid uname dlopen mmap munmap mprotect madvise wmemset ANativeWindow_lock ANativeWindow_unlockAndPost access realpath readlink rename renameat AInputQueue_attachLooper AInputQueue_detachLooper AInputQueue_getEvent AInputQueue_finishEvent AInputQueue_preDispatchEvent AMotionEvent_getHistorySize AMotionEvent_getPointerId AInputEvent_getType AMotionEvent_getPointerCount AMotionEvent_getAction AMotionEvent_getEventTime AMotionEvent_getX AMotionEvent_getY chmod ALooper_prepare ALooper_addFd ALooper_removeFd ALooper_pollOnce AConfiguration_new AConfiguration_fromAssetManager AConfiguration_getDensity AConfiguration_getUiModeNight AConfiguration_getLanguage AConfiguration_getCountry ANativeWindow_getWidth ANativeWindow_getHeight ANativeWindow_setBuffersGeometry AConfiguration_delete"
 
 # What the guest sees of the environment of the host. Not all of it, which can have secrets.
 const guest_variables = "HOME TMPDIR PATH LANG USER TEMP TMP"
@@ -613,7 +614,7 @@ fn post_phone(state: int) -> int
       finish(state, 0)
       return 0
     # A fixed client area and the system's built-in window procedure.
-    let style = 281542656  # WS_VISIBLE | WS_CAPTION | WS_SYSMENU
+    let style = 281542912  # SS_NOTIFY | WS_VISIBLE | WS_CAPTION | WS_SYSMENU
     let rect = bytes(16)
     put_int32(rect, 8, phone_width)
     put_int32(rect, 12, phone_height)
@@ -626,12 +627,124 @@ fn post_phone(state: int) -> int
     store_at(state + its_window, window)
   return paint_phone(state)
 
+# One pending message at a time. Leave the rest in the Windows queue until
+# Android consumes this one so a button-up cannot replace its button-down.
+const key_file = 1048577
+const key_ident = 256
+const key_size = 264
+const key_packet = 272
+const key_high = 288
+const touch_ident = 296
+const touch_ready = 304
+const touch_down = 312
+const touch_event = 320  # action, signed x, signed y, timestamp in ns
+
+library "user32.dll"
+  fn translate_key(msg: bytes) -> int32 = "TranslateMessage"
+  fn held_key(key: int32) -> int32 = "GetKeyState"
+  fn capture_mouse(window: int) -> int = "SetCapture"
+  fn release_mouse() -> int32 = "ReleaseCapture"
+
+fn phone_character(state: int, unit: int) -> bool
+  let high = load_at(state + key_high)
+  store_at(state + key_high, 0)
+  if unit < 32 or unit == 127
+    return false
+  if unit >= 55296 and unit < 56320
+    store_at(state + key_high, unit)
+    return false
+  let word = read_utf16le(slice_int(unit), 0, 1)
+  if high != 0 and unit >= 56320 and unit < 57344
+    word = read_utf16le(slice_int(high + unit * 65536), 0, 2)
+  let packet = bytes(16)
+  put_int32(packet, 0, 1)
+  put_int32(packet, 4, length(word))
+  for i in 0..length(word)
+    put_byte(packet, 8 + i, word[i])
+  copy_to(state + key_packet, packet, 16)
+  store_at(state + key_size, 8 + length(word))
+  return true
+
+fn android_key(vk: int) -> int
+  if vk >= 112 and vk <= 123
+    return vk - 112 + 131
+  if vk >= 65 and vk <= 90
+    return vk - 65 + 29
+  if vk >= 48 and vk <= 57
+    return vk - 48 + 7
+  let at = find([8, 9, 13, 16, 17, 27, 32, 33, 34, 35, 36, 37, 38, 39, 40, 45, 46], vk)
+  if at < 0
+    return 0
+  return [67, 61, 66, 59, 113, 111, 62, 92, 93, 123, 122, 21, 19, 22, 20, 124, 112][at]
+
+fn phone_key(state: int, key: int, flags: int)
+  store_at(state + key_packet, 4 + shift_left(8, 32))
+  store_at(state + key_packet + 8, key + shift_left(flags, 32))
+  store_at(state + key_size, 16)
+
+fn phone_touch(state: int, action: int, point: int)
+  let event = state + touch_event
+  store_at(event, action)
+  store_at(event + 8, bit_xor(bit_and(point, 65535), 32768) - 32768)
+  store_at(event + 16, bit_xor(bit_and(shift_right(point, 16), 65535), 32768) - 32768)
+  store_at(event + 24, clock() * 1000)
+  store_at(state + touch_ready, 1)
+
+fn phone_input(state: int, window: int, msg: bytes) -> bool
+  let kind = get_int32(msg, 8)
+  let value = u64_le(msg, 16)
+  let detail = u64_le(msg, 24)
+  if load_at(state + key_ident) != 0
+    if kind == 258
+      return phone_character(state, value)
+    if kind == 256 or kind == 257
+      let flags = 0
+      if bit_and(held_key(16), 32768) != 0
+        flags += 1
+      if bit_and(held_key(17), 32768) != 0
+        flags += 4
+      if kind == 256
+        translate_key(msg)
+        flags += 256
+        if bit_and(detail, 1073741824) != 0
+          flags += 512
+      let key = android_key(value)
+      if key != 0
+        phone_key(state, key, flags)
+        return true
+  if load_at(state + touch_ident) == 0
+    return false
+  # WM_LBUTTONDOWN and WM_LBUTTONDBLCLK both start a touch.
+  if kind == 513 or kind == 515
+    capture_mouse(window)
+    store_at(state + touch_down, 1)
+    phone_touch(state, 0, detail)
+    return true
+  if load_at(state + touch_down) != 0
+    if kind == 512
+      phone_touch(state, 2, detail)
+      return true
+    # Release on button up, cancel on lost capture or focus.
+    if kind == 514 or kind == 533 or kind == 8
+      store_at(state + touch_down, 0)
+      if kind != 533
+        release_mouse()
+      if kind == 514
+        phone_touch(state, 1, detail)
+      else
+        phone_touch(state, 3, 0)
+      return true
+  return false
+
+
 fn pump_phone(state: int) -> bool
   let window = load_at(state + its_window)
   if window == 0
     return true
   let msg = bytes(48)
   while get_message(msg, window, 0, 0, 1) != 0
+    if phone_input(state, window, msg)
+      return true
     dispatch_message(msg)
     if still_open(window) == 0
       store_at(state + its_window, 0)
@@ -654,10 +767,11 @@ fn phone_start(state: int) -> int
   store_at(area + 8, phone_width + shift_left(phone_height, 32))
   # show, window created, content rectangle, focus
   let events = [0, 0, 7, state + its_screen, 13, area, 6, 1]
-  let packet = bytes(64)
+  push(events, 11, state + touch_event)
+  let packet = bytes(length(events) * 8)
   for i, value in events
     put_whole(packet, i * 8, value)
-  if send_events(shift_right(files, 32), packet, 64) != 64
+  if send_events(shift_right(files, 32), packet, length(packet)) != length(packet)
     return 0
   store_at(loop_at, 1)
   return loop_at
@@ -671,8 +785,13 @@ fn phone_poll(state: int, timeout: int, fd: int, events: int, data: int) -> int
   let handle = file_handle(file)
   let started = clock()
   while true
-    if not pump_phone(state)
-      return -4
+    if load_at(state + touch_ready) == 0 and load_at(state + key_size) == 0
+      if not pump_phone(state)
+        return -4
+    if load_at(state + touch_ready) == 1
+      return load_at(state + touch_ident) - 1
+    if load_at(state + key_size) > 0
+      return load_at(state + key_ident) - 1
     if peek_pipe(handle, 0, 0, 0, available, 0) == 0
       return -4
     if u32_le(available, 0) > 0
@@ -736,6 +855,13 @@ fn bionic_call(state: int, name: text, v: bytes) -> int
     if name == "ANativeWindow_lock"
       return lock_phone(state, b)
     return post_phone(state)
+  if name == "chmod"
+    if a == 0
+      return with_errno(state, -14)
+    # The CRT represents owner read/write bits, not Unix groups or ACLs.
+    if c_chmod(wide(text_from(a, "")), bit_and(b, 384)) != 0
+      return with_errno(state, failed())
+    return 0
   if name == "access"
     return with_errno(state, file_call(269, -100, a, b, 0))
   # No symlink resolution yet. Noice falls back to the original path.
@@ -748,11 +874,62 @@ fn bionic_call(state: int, name: text, v: bytes) -> int
     return with_errno(state, linux_call(state, 264, -100, a, -100, b))
   if name == "renameat"
     return with_errno(state, linux_call(state, 264, a, b, c, d))
+  if name == "AInputQueue_attachLooper"
+    if a == state + touch_event and b == state + its_looper and d == 0
+      store_at(state + touch_ident, low_half(c) + 1)
+    return 0
+  if name == "AInputQueue_detachLooper"
+    store_at(state + touch_ident, 0)
+    store_at(state + touch_ready, 0)
+    return 0
+  if name == "AInputQueue_getEvent"
+    if load_at(state + touch_ready) != 1 or b == 0
+      return -11
+    store_at(b, state + touch_event)
+    store_at(state + touch_ready, 2)
+    return 0
+  if name == "AInputQueue_finishEvent"
+    store_at(state + touch_ready, 0)
+    return 0
+  if name == "AInputQueue_preDispatchEvent" or name == "AMotionEvent_getHistorySize" or name == "AMotionEvent_getPointerId"
+    return 0
+  if name == "AInputEvent_getType"
+    return 2
+  if name == "AMotionEvent_getPointerCount"
+    return 1
+  if name == "AMotionEvent_getAction"
+    return load_at(state + touch_event)
+  if name == "AMotionEvent_getEventTime"
+    return load_at(state + touch_event + 24)
+  if name == "read" and low_half(a) == key_file
+    let count = load_at(state + key_size)
+    if count == 0
+      return with_errno(state, -11)
+    if c < count
+      return with_errno(state, -22)
+    move_memory(b, state + key_packet, count)
+    store_at(state + key_size, 0)
+    return count
+  if name == "write" and low_half(a) == key_file
+    # The host has a physical keyboard. No soft keyboard needs to open.
+    return c
+
   if name == "ALooper_prepare"
     return phone_start(state)
   if name == "ALooper_addFd" or name == "ALooper_removeFd"
     if a != state + its_looper or load_at(a) == 0
       return -1
+    if low_half(b) == key_file
+      if name == "ALooper_removeFd"
+        let was = load_at(state + key_ident)
+        store_at(state + key_ident, 0)
+        store_at(state + key_high, 0)
+        store_at(state + key_size, 0)
+        return min(1, was)
+      if low_half(c) < 0 or low_half(d) != 1 or u64_le(v, 32) != 0
+        return -1
+      store_at(state + key_ident, low_half(c) + 1)
+      return 1
     let matches = low_half(b) == low_half(load_at(state + its_pipe))
     if name == "ALooper_removeFd"
       if not matches or load_at(state + its_ident) == 0
@@ -1226,6 +1403,20 @@ fn run_in(data: bytes, info: ElfInfo, span: Span, argv: [text], folder: text, en
         fail "android_app is outside the program"
       imports[name] = base + (value - span.from)
       continue
+    # NDK motion coordinates return a float in xmm0. Convert the signed
+    # client coordinate from the event in rdi (cvtsi2ss xmm0, [rdi+offset]).
+    if name == "AMotionEvent_getX" or name == "AMotionEvent_getY"
+      let at = its_imports + i * import_size
+      let code: [int] = []
+      emit(code, "f3 0f 2a 47")
+      let offset = 8
+      if name == "AMotionEvent_getY"
+        offset = 16
+      push(code, offset, 195)
+      for j, byte in code
+        put_byte(machine, at + j, byte)
+      imports[name] = state + at
+      continue
     # mov r11, the address of its name; jmp common
     let own: [int] = []
     let name_at = heap_take(heap, 8, length(name) + 1)
@@ -1255,6 +1446,7 @@ fn run_in(data: bytes, info: ElfInfo, span: Span, argv: [text], folder: text, en
   put_whole(machine, its_entry, base + entry)
   let env = guest_environment()
   if folder != ""
+    push(env, f"NOIRA_KEYS={key_file}")
     # A library has no first stack, so the variables are laid out the same way in the heap.
     let size = length(first_stack([], env, 0))
     let block = heap_take(heap, 0, size)
