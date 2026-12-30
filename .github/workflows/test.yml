@@ -1,0 +1,46 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NOIRA_COMMIT: 9f499ad38988d637317c755e565753b373124d120ebaa771cf1d895722a0db74
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        id: noira
+        with:
+          path: build/noira.exe
+          key: noira-${{ env.NOIRA_COMMIT }}
+      - name: Build Noira
+        if: steps.noira.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p build
+          git clone -q https://github.com/Nolygon/Noira build/Noira
+          git -C build/Noira checkout -q "$NOIRA_COMMIT"
+          build/Noira/bootstrap.bat
+          cp build/Noira/build/bootstrap/stage2.exe build/noira.exe
+      - run: build/noira.exe check main.na
+      - run: build/noira.exe test tests.na
+      - run: build/noira.exe build main.na --out build/noirbox.exe
+      - run: build/noirbox.exe --version
+      - run: build/noirbox.exe platforms
+      - uses: actions/upload-artifact@v6
+        with:
+          name: noirbox
+          path: build/noirbox.exe

@@ -2,13 +2,13 @@
 
 A multi-platform compatibility runtime and toolkit written in Noira, in the spirit of Wine and Tinydroid. It is **not** a virtual machine or a container: it reads programs for other platforms and, over time, runs them on the host by providing what they expect from their system.
 
-Version 0.0.2 runs x86-64 programs for Linux and apps for Android on Windows, when Noira built them and they need no window: their machine code runs as it is, inside the `noirbox` process. It also audits binaries and apps, and runs the int-only methods of Android DEX files.
+Version 0.0.3 runs x86-64 programs for Linux and apps for Android on Windows, when Noira built them and they need no window: their machine code runs as it is, inside the `noirbox` process. It also audits binaries and apps, and runs the int-only methods of Android DEX files.
 
 **This is no sandbox.** A program that you run can do whatever you can on your system, so only run what you trust.
 
 ## Architecture
 
-| Layer | What it does | In 0.0.2 |
+| Layer | What it does | In 0.0.3 |
 |---|---|---|
 | Host Shell | the `noirbox` command on your system | yes |
 | Execution Engines | run guest code | native x86-64 on Windows, Dalvik interpreter for int methods |
@@ -40,8 +40,8 @@ noira build main.na --out build/noirbox.exe
 |---|---|
 | `noirbox inspect FILE` | says what an APK, DEX, ELF, PE, Mach-O or ZIP file is |
 | `noirbox audit [--api N] FILE` | checks whether an APK, ELF, PE or Mach-O file can run on its platform; `--api` sets the Android version for APKs (default: the app's `minSdkVersion`) |
-| `noirbox dex FILE.dex\|APP.apk` | lists the classes and methods (of `classes.dex` in an APK) |
-| `noirbox dex FILE --exec Class.method [INT...]` | runs a static method with int arguments |
+| `noirbox dex FILE.dex\|APP.apk` | lists the classes and methods, of all of `classes.dex`, `classes2.dex` and on (up to the first missing one) in an APK |
+| `noirbox dex FILE --exec Class.method [INT...]` | runs a static method with int arguments, from the first DEX file that has it; with several it says which |
 | `noirbox run PROGRAM.elf [WORD...]` | runs an x86-64 program for Linux on Windows, with these words |
 | `noirbox run APP.apk` | runs the `lib/x86_64/libmain.so` of an app on Windows, and prints its log |
 | `noirbox platforms` | shows the layers and the state of each platform |
@@ -52,12 +52,19 @@ Exit codes: `0` for success, `1` when `audit` finds an error or a file can't be 
 
 An ELF file on its own is audited as a program for Linux, so an Android library reports that it needs Bionic. Audit the APK to check it for Android.
 
+## Environment and C functions
+
+A program or app sees `HOME`, `TMPDIR`, `PATH`, `LANG`, `USER`, `TEMP` and `TMP` of the host, and no other variable. Where Windows lacks `HOME`, `TMPDIR` or `USER`, they come from `USERPROFILE`, `TEMP` and `USERNAME`. The values are as Windows has them, so `PATH` has `;` and `\`.
+
+Version 0.0.3 adds `getenv`, `memcmp`, `nanosleep` and `bsearch`.
+
 ## What `run` can't do yet
 
 - Programs from other compilers than Noira, and static programs with a C library. They ask Linux in ways that `run` doesn't look for.
 - Threads: `pthread_create` runs the new thread to its end before it gives back.
 - Files beyond opening, reading and writing them, starting programs, and any socket except the log of Android. A system call that isn't there gives `ENOSYS` and is named on stderr.
-- The environment of a program is empty.
+- A method can't call a method of another DEX file.
+- Of the functions NorizonBrowser needs, windows, events, files, sockets, `poll` and `dlopen` are still missing.
 
 ## License
 

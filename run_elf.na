@@ -29,6 +29,7 @@ library "kernel32.dll"
   fn counter(out: bytes) -> int32 = "QueryPerformanceCounter"
   fn counter_speed(out: bytes) -> int32 = "QueryPerformanceFrequency"
   fn to_wide(kind: int32, how: int32, from: text, size: int32, to: bytes, room: int32) -> int32 = "MultiByteToWideChar"
+  fn sleep_ms(ms: int32) = "Sleep"
   fn folder_now(room: int32, out: bytes) -> int32 = "GetCurrentDirectoryW"
   fn go_to_folder(path: bytes) -> int32 = "SetCurrentDirectoryW"
   fn remove_folder(path: bytes) -> int32 = "RemoveDirectoryW"
@@ -67,6 +68,7 @@ const its_errno = 88
 const its_guest_stack = 96
 const its_first_value = 104
 const its_entry = 112
+const its_env = 120  # the guest's `envp`
 const its_stubs = 256
 const its_imports = 1024
 const import_size = 16
@@ -75,7 +77,10 @@ const import_size = 16
 const log_socket = 1048576
 const log_path = "/dev/socket/logdw"
 
-const known_imports = "malloc calloc realloc free memcpy memmove memset strlen arc4random_buf __errno __errno_location write read close clock_gettime exit _exit pthread_attr_init pthread_attr_setstacksize pthread_create __android_log_write socket connect send sendto __system_property_get"
+const known_imports = "malloc calloc realloc free memcpy memmove memset strlen arc4random_buf __errno __errno_location write read close clock_gettime exit _exit pthread_attr_init pthread_attr_setstacksize pthread_create __android_log_write socket connect send sendto __system_property_get getenv memcmp nanosleep bsearch"
+
+# What the guest sees of the environment of the host. Not all of it, which can have secrets.
+const guest_variables = "HOME TMPDIR PATH LANG USER TEMP TMP"
 
 fn put_whole(to: bytes, at: int, value: int)
   put_int32(to, at, low_half(value))
@@ -322,6 +327,57 @@ fn linux_call(state: int, number: int, a: int, b: int, c: int, d: int) -> int
 
 # Functions of libraries
 
+# `NAME=value` for each variable that is set. Linux names that Windows lacks come from the Windows ones.
+fn guest_environment() -> [text]
+  let other = {"HOME": "USERPROFILE", "TMPDIR": "TEMP", "USER": "USERNAME"}
+  let out: [text] = []
+  for name in split(guest_variables, " ")
+    let value = environment(name)
+    if value == "" and get(other, name, "") != ""
+      value = environment(get(other, name, ""))
+    if value != ""
+      push(out, f"{name}={value}")
+  return out
+
+# Where the value of a variable is in the guest, or 0.
+fn guest_getenv(state: int, at: int) -> int
+  if at == 0
+    return 0
+  let name = text_from(at, "")
+  if name == "" or contains(name, "=")
+    return 0
+  let list = load_at(state + its_env)
+  while list != 0 and load_at(list) != 0
+    let entry = load_at(list)
+    if starts_with(text_from(entry, ""), name + "=")
+      return entry + length(name) + 1
+    list += 8
+  return 0
+
+fn compare_memory(a: int, b: int, size: int) -> int
+  let done = 0
+  while done < size
+    let some = min(size - done, 65536)
+    let x = bytes(some)
+    let y = bytes(some)
+    copy_from(x, a + done, some)
+    copy_from(y, b + done, some)
+    for i in 0..some
+      if get_byte(x, i) != get_byte(y, i)
+        return get_byte(x, i) - get_byte(y, i)
+    done += some
+  return 0
+
+# Nothing interrupts the sleep, so what is left of it is never written.
+fn guest_sleep(wanted: int) -> int
+  let seconds = load_at(wanted)
+  let nanoseconds = load_at(wanted + 8)
+  if seconds < 0 or nanoseconds < 0 or nanoseconds >= 1000000000
+    return -22
+  # shortcut: at most 23 days at once, which `Sleep` can count.
+  sleep_ms(min(seconds, 2000000) * 1000 + (nanoseconds + 999999) // 1000000)
+  return 0
+
 fn with_errno(state: int, result: int) -> int
   if result < 0 and result > -4096
     store_at(state + its_errno, -result)
@@ -356,6 +412,12 @@ fn bionic_call(state: int, name: text, v: bytes) -> int
     return a
   if name == "strlen"
     return text_size(a)
+  if name == "memcmp"
+    return compare_memory(a, b, c)
+  if name == "getenv"
+    return guest_getenv(state, a)
+  if name == "nanosleep"
+    return with_errno(state, guest_sleep(a))
   if name == "arc4random_buf"
     let at = a
     let left = b
@@ -460,8 +522,8 @@ fn emit_wide_registers(out: [int], how: int)
     push(out, 15, how, 132 + (6 + i) % 8 * 8, 36)
     emit_int(out, i * 16, 4)
 
-# `enter`, `leave`, `common` and `on_fault`, one after the other, with where each starts.
-record Stubs code:[int] leave=0 common=0 fault=0
+# `enter`, `leave`, `common`, `on_fault` and `bsearch`, one after the other, with where each starts.
+record Stubs code:[int] leave=0 common=0 fault=0 search=0
 
 fn make_stubs(state: int, import_handler: int, trap_handler: int) -> Stubs
   let s = Stubs()
@@ -509,6 +571,18 @@ fn make_stubs(state: int, import_handler: int, trap_handler: int) -> Stubs
   emit(out, "ff d0 49 b8")
   emit_int(out, state, 8)
   emit(out, "49 8b 60 38 c3 31 c0 c3")
+  s.search = length(out)
+  # `bsearch(key, base, count, size, order)` as machine code of the guest, because `order` is the guest's and nothing here calls it.
+  # push rbx, rbp, r12, r13, r14, r15; sub rsp, 8; mov r12, rdi; mov r13, rsi; mov r14, rdx; mov r15, rcx; mov rbp, r8
+  emit(out, "53 55 41 54 41 55 41 56 41 57 48 83 ec 08 49 89 fc 49 89 f5 49 89 d6 49 89 cf 4c 89 c5")
+  # again: test r14, r14; jz none; mov rbx, r14; shr rbx, 1; mov rax, rbx; imul rax, r15; add rax, r13; mov [rsp], rax
+  emit(out, "4d 85 f6 74 3c 4c 89 f3 48 d1 eb 48 89 d8 49 0f af c7 4c 01 e8 48 89 04 24")
+  # mov rdi, r12; mov rsi, rax; call rbp; test eax, eax; jz found; js lower
+  emit(out, "4c 89 e7 48 89 c6 ff d5 85 c0 74 16 78 0f")
+  # mov r13, [rsp]; add r13, r15; sub r14, rbx; dec r14; jmp again; lower: mov r14, rbx; jmp again
+  emit(out, "4c 8b 2c 24 4d 01 fd 49 29 de 49 ff ce eb ca 49 89 de eb c5")
+  # found: mov rax, [rsp]; jmp out; none: xor eax, eax; out: add rsp, 8; pop r15, r14, r13, r12, rbp, rbx; ret
+  emit(out, "48 8b 04 24 eb 02 31 c0 48 83 c4 08 41 5f 41 5e 41 5d 41 5c 5d 5b c3")
   s.code = out
   return s
 
@@ -633,18 +707,24 @@ fn relocate(data: bytes, info: ElfInfo, d: ElfDynamic, table: int, size: int, sp
 
 # Running
 
-# What Linux puts on the stack of a new program, for a stack that ends at `top`: the number of words, their addresses, a 0, no environment,
-# and no facts about the system. The first byte belongs to the address `top - length(...)`, which divides by 16.
-fn first_stack(argv: [text], top: int) -> bytes
-  let size = (length(argv) + 5) * 8
+# What Linux puts on the stack of a new program, for a stack that ends at `top`: the number of words, their addresses, a 0, the addresses
+# of the variables, a 0, and no facts about the system. The first byte belongs to the address `top - length(...)`, which divides by 16.
+fn first_stack(argv: [text], env: [text], top: int) -> bytes
+  let size = (length(argv) + length(env) + 5) * 8
   let words_at = size
-  for word in argv
+  let all = copy(argv)
+  push_all(all, env)
+  for word in all
     size += length(word) + 1
   size = (size + 15) // 16 * 16
   let out = bytes(size)
   put_whole(out, 0, length(argv))
-  for i, word in argv
-    put_whole(out, 8 + i * 8, top - size + words_at)
+  for i, word in all
+    # The variables come one place later, after the 0 that ends the words.
+    let place = 8 + i * 8
+    if i >= length(argv)
+      place += 8
+    put_whole(out, place, top - size + words_at)
     for j in 0..length(word)
       put_byte(out, words_at + j, word[j])
     words_at += length(word) + 1
@@ -730,6 +810,8 @@ fn run_in(data: bytes, info: ElfInfo, span: Span, argv: [text], folder: text, en
     for j, b in own
       put_byte(machine, at + j, b)
     imports[name] = state + at
+    if name == "bsearch"
+      imports[name] = state + its_stubs + stubs.search
   let image = try build_image(data, info, span, base, imports)
   copy_to(base, image, length(image))
   let leave = state + its_stubs + stubs.leave
@@ -738,7 +820,15 @@ fn run_in(data: bytes, info: ElfInfo, span: Span, argv: [text], folder: text, en
   put_whole(machine, its_leave, leave)
   put_whole(machine, its_heap, heap)
   put_whole(machine, its_entry, base + entry)
+  let env = guest_environment()
   if folder != ""
+    # A library has no first stack, so the variables are laid out the same way in the heap.
+    let size = length(first_stack([], env, 0))
+    let block = heap_take(heap, 0, size)
+    if block == 0
+      fail "Windows has no room for the program"
+    copy_to(block, first_stack([], env, block + size), size)
+    put_whole(machine, its_env, block + 16)
     let activity = new_activity(heap, folder)
     if activity == 0
       fail "Windows has no room for the program"
@@ -747,9 +837,10 @@ fn run_in(data: bytes, info: ElfInfo, span: Span, argv: [text], folder: text, en
     put_whole(machine, its_guest_stack, top - 24)
     put_whole(machine, its_first_value, activity)
   else
-    let words = first_stack(argv, top)
+    let words = first_stack(argv, env, top)
     if length(words) > 1048576
       fail "too many words for the program"
+    put_whole(machine, its_env, top - length(words) + (length(argv) + 2) * 8)
     copy_to(top - length(words), words, length(words))
     put_whole(machine, its_guest_stack, top - length(words))
   copy_to(state, machine, length(machine))

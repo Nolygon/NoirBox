@@ -10,9 +10,11 @@ use windows
 use apple
 use run_elf
 
-const noirbox_version = "0.0.2"
+const noirbox_version = "0.0.3"
 
 record Audit report="" findings:[AuditFinding]
+record NamedDex name="" dex:DexFile
+record DexAnswer from="" result:VmResult
 
 fn main()
   let words = args()
@@ -141,15 +143,55 @@ fn dotted(name: text) -> text
     return replace(slice(name, 1, length(name) - 1), "/", ".")
   return name
 
-# shortcut: only `classes.dex` of an APK, look in `classes2.dex` and on when an app needs it.
-fn dex_of(data: bytes) -> DexFile or mistake
+# A DEX file as it is, or `classes.dex`, `classes2.dex` and on of an APK, up to the first that is missing.
+fn dex_files_of(data: bytes) -> [NamedDex] or mistake
   if detect_format(data) != Format.apk
-    return try parse_dex(data)
+    return [NamedDex(name="DEX", dex=try parse_dex(data))]
   let archive = try parse_zip(data)
-  let entry = find_entry(archive, "classes.dex")
-  if not entry
+  let out: [NamedDex] = []
+  while true
+    let name = "classes.dex"
+    if length(out) > 0
+      name = f"classes{length(out) + 1}.dex"
+    let entry = find_entry(archive, name)
+    if not entry
+      break
+    push(out, NamedDex(name=name, dex=try parse_dex(try extract_entry(data, entry))))
+  if length(out) == 0
     fail "the APK has no classes.dex"
-  return try parse_dex(extract_entry(data, entry))
+  return out
+
+fn dex_listing(files: [NamedDex]) -> text
+  let lines: [text] = []
+  for f in files
+    let d = f.dex
+    if not d
+      continue
+    let head = f"DEX version {d.version}"
+    if f.name != "DEX"
+      head = f"{f.name}: {head}"
+    push(lines, head)
+    for c in d.classes
+      push(lines, dotted(c.name))
+      for m in c.methods
+        push(lines, f"  {dotted(c.name)}.{m.name} {m.proto}")
+  return join(lines, "\n")
+
+# Runs the method in the first DEX file that has it. A method can't call one of another file yet.
+fn exec_in_dex_files(files: [NamedDex], class_name: text, method_name: text, numbers: [int]) -> DexAnswer
+  let no_class = f"class {class_name} not found"
+  let no_method = f"method {method_name} not found in {class_name}"
+  let missing = no_class
+  for f in files
+    let d = f.dex
+    if not d
+      continue
+    let result = exec_dex_method(d, class_name, method_name, numbers)
+    if result.error == no_method
+      missing = no_method
+    else if result.error != no_class
+      return DexAnswer(from=f.name, result=result)
+  return DexAnswer(result=VmResult(ok=false, error=missing))
 
 fn dex_command(words: [text]) or mistake
   if length(words) == 0 or length(words) == 2 or length(words) > 1 and words[1] != "--exec"
@@ -170,17 +212,20 @@ fn dex_command(words: [text]) or mistake
         stop(f"`{word}` isn't a whole number.", 2)
         return
       push(numbers, n)
-  let d = try dex_of(try read_input(words[0]))
+  let files = try dex_files_of(try read_input(words[0]))
   if target == ""
-    print(f"DEX version {d.version}")
-    for c in d.classes
-      print(dotted(c.name))
-      for m in c.methods
-        print(f"  {dotted(c.name)}.{m.name} {m.proto}")
+    print(dex_listing(files))
     return
-  let result = exec_dex_method(d, class_name, method_name, numbers)
-  if not result.ok
-    stop("error: " + result.error, 1)
+  let answer = exec_in_dex_files(files, class_name, method_name, numbers)
+  let result = answer.result
+  if not result or not result.ok
+    let why = ""
+    if result
+      why = result.error
+    stop("error: " + why, 1)
+    return
+  if length(files) > 1
+    print(f"from {answer.from}")
   print(f"result: {result.value} ({result.steps} steps)")
 
 fn run_command(words: [text]) or mistake
