@@ -2,13 +2,13 @@
 
 A multi-platform compatibility runtime and toolkit written in Noira, in the spirit of Wine and Tinydroid. It is **not** a virtual machine or a container: it reads programs for other platforms and, over time, runs them on the host by providing what they expect from their system.
 
-Version 0.0.3 runs x86-64 programs for Linux and apps for Android on Windows, when Noira built them and they need no window: their machine code runs as it is, inside the `noirbox` process. It also audits binaries and apps, and runs the int-only methods of Android DEX files.
+Version 0.0.9 runs x86-64 Noira programs for Linux and Android on Windows, including live HTTPS browsing in Lorizon Browser. Their machine code runs inside the `noirbox` process. It also audits binaries and apps, and runs the int-only methods of Android DEX files.
 
 **This is no sandbox.** A program that you run can do whatever you can on your system, so only run what you trust.
 
 ## Architecture
 
-| Layer | What it does | In 0.0.3 |
+| Layer | What it does | In 0.0.9 |
 |---|---|---|
 | Host Shell | the `noirbox` command on your system | yes |
 | Execution Engines | run guest code | native x86-64 on Windows, Dalvik interpreter for int methods |
@@ -19,10 +19,24 @@ Version 0.0.3 runs x86-64 programs for Linux and apps for Android on Windows, wh
 
 1. Done in v0.0.1: binary and APK auditor, DEX virtual machine
 2. Done in v0.0.2: native runner for x86-64 Linux and Android ELF programs on Windows
-3. Next: `libandroid.so`, Bionic sockets on WinSock2, and a phone window made with Noice, to run `NorizonBrowser.apk`
+3. Lorizon Browser has a window in v0.0.5 and mouse and keyboard input in v0.0.6. Version 0.0.7 adds outbound TCP, connected UDP, socket polling and positional file reads. Android apps can read the first Windows IPv4 DNS server through `net.dns1`.
 4. ARM64 ↔ x86-64 translator
 5. Android: AOSP framework and GLES
 6. Windows PE and Apple Mach-O programs
+
+## Lorizon Browser on Windows
+
+Build [Lorizon Browser](https://github.com/Nolygon/LorizonBrowser) for Android with x86-64 support. From the NoirBox checkout, run the APK directly.
+
+```powershell
+.\build\noirbox.exe run ..\LorizonBrowser\build\LorizonBrowser.apk
+```
+
+Click to tap and hold the left mouse button to drag in the 412 × 860 window. Open Tabs and tap New tab, or click the address bar, type `norizon:settings` and press Enter. Drag the Tabs sheet down to dismiss it. Close the window with its title bar.
+
+The launcher in `preview-lorizon.ps1` uses the same command with sibling checkouts. To capture the first frame without opening a window, set `NOIRBOX_FRAME` to an absolute BMP output path before running the same command. Clear it afterwards.
+
+Noira's first Android pipe carries the activity events. NoirBox sends the screen, usable rectangle and focus, then polls the pipe on the single guest thread. The app draws into a persistent 32-bit software buffer. Windows displays its pixels directly. Like [TinyDroid's host](https://github.com/zhinea/tinydroid/blob/HEAD/host/src/main.rs), the display code lives on the host side. This implementation targets Noira's native Android activity protocol.
 
 ## Quickstart
 
@@ -58,13 +72,17 @@ A program or app sees `HOME`, `TMPDIR`, `PATH`, `LANG`, `USER`, `TEMP` and `TMP`
 
 Version 0.0.3 adds `getenv`, `memcmp`, `nanosleep` and `bsearch`.
 
+Version 0.0.4 adds guest-only `setenv`, C runtime error messages through `strerror`, and basic file operations for Android. Apps can use `open`, `mkdir`, `stat`, `fstat`, `unlink`, `rmdir` and their applicable `*at` forms. Relative paths require `AT_FDCWD`. Only zero flags work for `fstatat`. Windows supplies the permissions and timestamps. Linux programs can also create and remove directories, check paths and delete files.
+
+Noira apps can resolve `android_app` from their own `libmain.so`.
+
 ## What `run` can't do yet
 
 - Programs from other compilers than Noira, and static programs with a C library. They ask Linux in ways that `run` doesn't look for.
 - Threads: `pthread_create` runs the new thread to its end before it gives back.
-- Files beyond opening, reading and writing them, starting programs, and any socket except the log of Android. A system call that isn't there gives `ENOSYS` and is named on stderr.
-- A method can't call a method of another DEX file.
-- Of the functions NorizonBrowser needs, windows, events, files, sockets, `poll` and `dlopen` are still missing.
+- Listing a folder works since v0.0.9. File operations relative to a directory descriptor, starting programs, and listening sockets. A missing system call returns `ENOSYS` and is named on stderr.
+- Mouse input emulates one finger. Use a drag instead of the scroll wheel. Keyboard text and editing keys use the Noira Android keyboard channel. Clipboard sync, multitouch and the on-screen keyboard are unavailable.
+- The looper supports the activity pipe, touch queue and keyboard channel. Polling mixed files and sockets, dynamic libraries and symlink resolution are unavailable.
 
 ## License
 

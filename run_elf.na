@@ -5,11 +5,16 @@
 # library becomes a small piece of machine code that calls `on_import`. Both run on the stack of this program and never call the guest, so
 # the guest can be left at any time by going back to the stack that `enter` noted.
 use bytes_io
+use folders
+use network
 use elf
 use linux
 use zip
 
 library "kernel32.dll"
+  fn current_module(name: int) -> int = "GetModuleHandleW"
+  fn loaded_module(name: bytes) -> int = "GetModuleHandleW"
+  fn procedure(module: int, name: text) -> int = "GetProcAddress"
   fn copy_from(to: bytes, from: int, size: int) = "RtlMoveMemory"
   fn copy_to(to: int, from: bytes, size: int) = "RtlMoveMemory"
   fn move_memory(to: int, from: int, size: int) = "RtlMoveMemory"
@@ -29,12 +34,16 @@ library "kernel32.dll"
   fn counter(out: bytes) -> int32 = "QueryPerformanceCounter"
   fn counter_speed(out: bytes) -> int32 = "QueryPerformanceFrequency"
   fn to_wide(kind: int32, how: int32, from: text, size: int32, to: bytes, room: int32) -> int32 = "MultiByteToWideChar"
+  fn move_path(old: bytes, new: bytes, flags: int32) -> int32 = "MoveFileExW"
+  fn path_error() -> int32 = "GetLastError"
+  fn peek_pipe(handle: int, buffer: int, size: int32, read_out: int, available: bytes, left: int) -> int32 = "PeekNamedPipe"
   fn sleep_ms(ms: int32) = "Sleep"
   fn folder_now(room: int32, out: bytes) -> int32 = "GetCurrentDirectoryW"
   fn go_to_folder(path: bytes) -> int32 = "SetCurrentDirectoryW"
   fn remove_folder(path: bytes) -> int32 = "RemoveDirectoryW"
 
 library "msvcrt.dll"
+  fn buffer_address(to: bytes, source: bytes, size: int) -> int = "memmove"
   # It calls `order(key, item)` once for one item, which is how `enter` gets called.
   fn call_once(key: int, items: int, count: int, size: int, order: int) -> int = "bsearch"
   # With "" as the second text, this is the text at an address.
@@ -42,12 +51,22 @@ library "msvcrt.dll"
   fn text_size(at: int) -> int = "strlen"
   fn set_mode(file: int32, mode: int32) -> int32 = "_setmode"
   fn c_open(path: bytes, how: int32, rights: int32) -> int32 = "_wopen"
+  fn c_seek(file: int32, offset: int, origin: int32) -> int = "_lseeki64"
   fn c_read(file: int32, into: int, size: int32) -> int32 = "_read"
   fn c_write(file: int32, from: int, size: int32) -> int32 = "_write"
   fn c_close(file: int32) -> int32 = "_close"
+  fn file_handle(file: int32) -> int = "_get_osfhandle"
+  fn send_events(file: int32, packet: bytes, size: int32) -> int32 = "_write"
   fn c_pipe(files: int, size: int32, mode: int32) -> int32 = "_pipe"
   fn c_about(file: int32, out: bytes) -> int32 = "_fstat64"
+  fn c_path_info(path: bytes, out: bytes) -> int32 = "_wstat64"
+  fn c_chmod(path: bytes, mode: int32) -> int32 = "_wchmod"
+  fn c_access(path: bytes, mode: int32) -> int32 = "_waccess"
+  fn c_mkdir(path: bytes) -> int32 = "_wmkdir"
+  fn c_unlink(path: bytes) -> int32 = "_wunlink"
+  fn c_rmdir(path: bytes) -> int32 = "_wrmdir"
   fn c_mistake() -> int = "_errno"
+  fn c_error_text(code: int32) -> int = "strerror"
 
 library "bcrypt.dll"
   fn random_bytes(kind: int, out: int, size: int32, how: int32) -> int32 = "BCryptGenRandom"
@@ -69,15 +88,18 @@ const its_guest_stack = 96
 const its_first_value = 104
 const its_entry = 112
 const its_env = 120  # the guest's `envp`
-const its_stubs = 256
-const its_imports = 1024
+const its_env_block = 128  # owned copy after setenv, distinct from the initial stack
+const its_network = 352
+const its_folders = 360  # the first folder that the guest has open, see folders.na
+const its_stubs = 384
+const its_imports = 1152
 const import_size = 16
 
-# The one socket there is: the log of Android. No file of Windows' C library gets such a high number.
+# The Android log uses a separate descriptor. No file of Windows' C library gets such a high number.
 const log_socket = 1048576
 const log_path = "/dev/socket/logdw"
 
-const known_imports = "malloc calloc realloc free memcpy memmove memset strlen arc4random_buf __errno __errno_location write read close clock_gettime exit _exit pthread_attr_init pthread_attr_setstacksize pthread_create __android_log_write socket connect send sendto __system_property_get getenv memcmp nanosleep bsearch"
+const known_imports = "malloc calloc realloc free memcpy memmove memset strlen arc4random_buf __errno __errno_location write read pread pread64 close clock_gettime exit _exit pthread_attr_init pthread_attr_setstacksize pthread_create __android_log_write socket connect send sendto recv poll getsockopt setsockopt __system_property_get getenv setenv memcmp nanosleep bsearch strerror mkdir mkdirat open open64 openat openat64 stat stat64 fstat fstat64 fstatat fstatat64 unlink unlinkat remove rmdir getpid uname dlopen mmap munmap mprotect madvise wmemset ANativeWindow_lock ANativeWindow_unlockAndPost access realpath readlink rename renameat AInputQueue_attachLooper AInputQueue_detachLooper AInputQueue_getEvent AInputQueue_finishEvent AInputQueue_preDispatchEvent AMotionEvent_getHistorySize AMotionEvent_getPointerId AInputEvent_getType AMotionEvent_getPointerCount AMotionEvent_getAction AMotionEvent_getEventTime AMotionEvent_getX AMotionEvent_getY chmod ALooper_prepare ALooper_addFd ALooper_removeFd ALooper_pollOnce AConfiguration_new AConfiguration_fromAssetManager AConfiguration_getDensity AConfiguration_getUiModeNight AConfiguration_getLanguage AConfiguration_getCountry ANativeWindow_getWidth ANativeWindow_getHeight ANativeWindow_setBuffersGeometry AConfiguration_delete"
 
 # What the guest sees of the environment of the host. Not all of it, which can have secrets.
 const guest_variables = "HOME TMPDIR PATH LANG USER TEMP TMP"
@@ -226,12 +248,10 @@ fn linux_open(folder: int, path: text, how: int, rights: int) -> int
     return failed()
   return file
 
-fn linux_about(file: int, out: int) -> int
-  let from = bytes(56)
-  if c_about(file, from) != 0
-    return failed()
+# Windows _stat64 to Linux x86-64 struct stat, also used by Bionic.
+fn file_info(from: bytes, out: int) -> int
   let to = bytes(144)
-  put_int32(to, 16, 1)
+  put_int32(to, 16, u16_le(from, 8))
   put_int32(to, 24, u16_le(from, 6))
   put_whole(to, 48, u64_le(from, 24))
   put_int32(to, 56, 4096)
@@ -239,6 +259,39 @@ fn linux_about(file: int, out: int) -> int
   put_whole(to, 88, u64_le(from, 40))
   put_whole(to, 104, u64_le(from, 48))
   copy_to(out, to, 144)
+  return 0
+
+fn file_call(number: int, folder: int, at: int, value: int, flags: int) -> int
+  if at == 0
+    return -14
+  let path = text_from(at, "")
+  if number == 257
+    return linux_open(folder, path, value, flags)
+  if folder != -100 and not starts_with(path, "/")
+    return -9
+  let name = wide(path)
+  if number == 262
+    if low_half(flags) != 0
+      return -22
+    let info = bytes(56)
+    if c_path_info(name, info) != 0
+      return failed()
+    return file_info(info, value)
+  let result = 0
+  if number == 269
+    if bit_and(value, 7) != value
+      return -22
+    result = c_access(name, bit_and(value, 6))
+  else if number == 258
+    result = c_mkdir(name)
+  else if number == 263 and low_half(value) == 512
+    result = c_rmdir(name)
+  else if number == 263 and low_half(value) == 0
+    result = c_unlink(name)
+  else
+    return -22
+  if result != 0
+    return failed()
   return 0
 
 # What an app sends to the log: 11 bytes with the log, the thread and the time, how bad it is, then who says it and what, each with a 0.
@@ -264,6 +317,29 @@ fn linux_write(file: int, from: int, size: int) -> int
 # Gives back what Linux would: a mistake is a number from -4095 to -1.
 fn linux_call(state: int, number: int, a: int, b: int, c: int, d: int) -> int
   let file = low_half(a)
+  if number == 17
+    if file < 0 or file >= 8192
+      return -9
+    if d < 0
+      return -22
+    # Guest calls run serially. Restore the cursor even on a short or failed read.
+    let before = c_seek(file, 0, 1)
+    if before < 0 or c_seek(file, d, 0) < 0
+      return failed()
+    let got = c_read(file, b, clamp(c, 0, 1073741824))
+    if got < 0
+      got = failed()
+    if c_seek(file, before, 0) < 0 and got >= 0
+      return failed()
+    return got
+  if number == 7
+    return poll_network(state, a, b, low_half(c))
+  if network_file(file) and (number == 0 or number == 1 or number == 3 or number == 42 or number == 44 or number == 45)
+    return socket_io(state, number, file, b, c, low_half(d))
+  if folder_file(file) and (number == 0 or number == 3 or number == 5 or number == 217)
+    return folder_call(state, number, file, b, c)
+  if number == 217
+    return -20
   if number == 0
     let got = c_read(file, b, clamp(c, 0, 1073741824))
     if got < 0
@@ -274,9 +350,21 @@ fn linux_call(state: int, number: int, a: int, b: int, c: int, d: int) -> int
   if number == 3
     if file != log_socket and c_close(file) != 0
       return failed()
+    for i in 0..load_at(state + its_pipe_count) * 2
+      let slot = state + its_pipe_files + i * 8
+      if load_at(slot) == file + 1
+        store_at(slot, 0)
+        if i < 2
+          store_at(state + its_pipe, 0)
+          store_at(state + its_ident, 0)
     return 0
+  if number == 4
+    return file_call(262, -100, a, b, 0)
   if number == 5
-    return linux_about(file, b)
+    let info = bytes(56)
+    if c_about(file, info) != 0
+      return failed()
+    return file_info(info, b)
   if number == 9
     return linux_map(state, b, c, d)
   if number == 10
@@ -294,9 +382,9 @@ fn linux_call(state: int, number: int, a: int, b: int, c: int, d: int) -> int
     # The first thread of a program has the number of the program.
     return own_number()
   if number == 41
-    if low_half(a) != 1
-      return -97
-    return log_socket
+    if low_half(a) == 1
+      return log_socket
+    return new_socket(state, low_half(a), low_half(b), low_half(c))
   if number == 42
     if file == log_socket and text_from(b + 2, "") == log_path
       return 0
@@ -316,11 +404,46 @@ fn linux_call(state: int, number: int, a: int, b: int, c: int, d: int) -> int
   if number == 228
     linux_time(low_half(a), b)
     return 0
-  if number == 257
-    return linux_open(file, text_from(b, ""), c, d)
+  if number == 83
+    return file_call(258, -100, a, b, 0)
+  if number == 84 or number == 87
+    if number == 84
+      return file_call(263, -100, a, 512, 0)
+    return file_call(263, -100, a, 0, 0)
+  if number == 257 and b != 0
+    let path = text_from(b, "")
+    if (file == -100 or starts_with(path, "/")) and is_directory(path)
+      return open_folder(state, path, c)
+    # O_DIRECTORY
+    if bit_and(c, 65536) != 0 and path_kind(wide(path)) != -1
+      return -20
+  if number == 257 or number == 258 or number == 262 or number == 263 or number == 269
+    return file_call(number, file, b, c, d)
+  if number == 264
+    if b == 0 or d == 0
+      return -14
+    if file != -100 or low_half(c) != -100
+      return -9
+    if move_path(wide(text_from(b, "")), wide(text_from(d, "")), 1) == 0
+      let error = path_error()
+      if error == 2 or error == 3
+        return -2
+      if error == 17
+        return -18
+      return -13
+    return 0
   if number == 293
     if c_pipe(a, 65536, 32768 + 128) != 0
       return failed()
+    if load_at(state + its_first_value) != 0
+      let slot = load_at(state + its_pipe_count)
+      if slot < 2
+        let files = load_at(a)
+        if slot == 0
+          store_at(state + its_pipe, files)
+        store_at(state + its_pipe_files + slot * 16, low_half(files) + 1)
+        store_at(state + its_pipe_files + slot * 16 + 8, shift_right(files, 32) + 1)
+        store_at(state + its_pipe_count, slot + 1)
     return 0
   say(2, f"noirbox: system call {number} ({syscall_name("x86_64", number)}) isn't there yet")
   return -38
@@ -354,6 +477,36 @@ fn guest_getenv(state: int, at: int) -> int
     list += 8
   return 0
 
+fn guest_setenv(state: int, key: int, value: int, overwrite: int) -> int
+  if key == 0 or value == 0
+    return -22
+  let name = text_from(key, "")
+  if name == "" or contains(name, "=")
+    return -22
+  let env: [text] = []
+  let list = load_at(state + its_env)
+  while list != 0 and load_at(list) != 0
+    let entry = text_from(load_at(list), "")
+    if starts_with(entry, name + "=")
+      if low_half(overwrite) == 0
+        return 0
+    else
+      push(env, entry)
+    list += 8
+  push(env, name + "=" + text_from(value, ""))
+  let heap = load_at(state + its_heap)
+  let size = length(first_stack([], env, 0))
+  let block = heap_take(heap, 0, size)
+  if block == 0
+    return -12
+  copy_to(block, first_stack([], env, block + size), size)
+  let old = load_at(state + its_env_block)
+  store_at(state + its_env_block, block)
+  store_at(state + its_env, block + 16)
+  if old != 0
+    heap_free(heap, 0, old)
+  return 0
+
 fn compare_memory(a: int, b: int, size: int) -> int
   let done = 0
   while done < size
@@ -384,12 +537,499 @@ fn with_errno(state: int, result: int) -> int
     return -1
   return result
 
+# Noira creates its activity message pipe before starting the application thread.
+# The single guest thread listens for input by identifier, without callbacks.
+const its_pipe = 136
+const its_looper = 144
+const its_ident = 152
+const its_data = 160
+const its_area = 168
+const its_screen = 184
+const phone_width = 412
+const phone_height = 860
+
+library "user32.dll"
+  fn register_phone(info: bytes) -> int32 = "RegisterClassExW"
+  fn system_cursor(module: int, name: int) -> int = "LoadCursorW"
+  fn make_window(extra: int32, kind: bytes, title: bytes, style: int, x: int32, y: int32, w: int32, h: int32, owner: int, menu: int, app: int, data: int) -> int = "CreateWindowExW"
+  fn size_window(rect: bytes, style: int32, menu: int32) -> int32 = "AdjustWindowRect"
+  fn get_message(msg: bytes, window: int, first: int32, last: int32, remove: int32) -> int32 = "PeekMessageW"
+  fn dispatch_message(msg: bytes) -> int = "DispatchMessageW"
+  fn still_open(window: int) -> int32 = "IsWindow"
+  fn drop_window(window: int) -> int32 = "DestroyWindow"
+  fn get_dc(window: int) -> int = "GetDC"
+  fn release_dc(window: int, dc: int) -> int32 = "ReleaseDC"
+
+library "gdi32.dll"
+  fn draw_frame(dc: int, x: int32, y: int32, w: int32, h: int32, sx: int32, sy: int32, start: int32, rows: int32, pixels: int, info: bytes, mode: int32) -> int32 = "SetDIBitsToDevice"
+
+const its_pixels = 192
+const its_window = 200
+const its_lock = 208
+const its_pipe_files = 216
+const its_pipe_count = 248
+const frame_size = phone_width * phone_height * 4
+
+# A guest can exit before it closes its activity and acknowledgement pipes.
+fn close_phone_pipes(state: int)
+  for i in 0..load_at(state + its_pipe_count) * 2
+    let slot = state + its_pipe_files + i * 8
+    let file = load_at(slot) - 1
+    if file >= 0
+      c_close(file)
+      store_at(slot, 0)
+
+fn lock_phone(state: int, out: int) -> int
+  if out == 0 or load_at(state + its_lock) != 0
+    return -22
+  let pixels = load_at(state + its_pixels)
+  if pixels == 0
+    pixels = heap_take(load_at(state + its_heap), 8, frame_size)
+    if pixels == 0
+      return -12
+    store_at(state + its_pixels, pixels)
+  let buffer = bytes(48)
+  put_int32(buffer, 0, phone_width)
+  put_int32(buffer, 4, phone_height)
+  put_int32(buffer, 8, phone_width)
+  put_int32(buffer, 12, load_at(state + its_screen))
+  put_whole(buffer, 16, pixels)
+  copy_to(out, buffer, 48)
+  store_at(state + its_lock, 1)
+  return 0
+
+# A top-down DIB with Android's red and blue masks. Keep the same buffer for dirty rectangles.
+fn phone_bitmap() -> bytes
+  let info = bytes(52)
+  put_int32(info, 0, 40)
+  put_int32(info, 4, phone_width)
+  put_int32(info, 8, -phone_height)
+  put_int32(info, 12, 2097153)
+  put_int32(info, 16, 3)
+  put_int32(info, 20, frame_size)
+  put_int32(info, 40, 255)
+  put_int32(info, 44, 65280)
+  put_int32(info, 48, 16711680)
+  return info
+
+fn save_frame(path: text, pixels: int) or mistake
+  let image = bytes(66)
+  put_byte(image, 0, 66)
+  put_byte(image, 1, 77)
+  put_int32(image, 2, 66 + frame_size)
+  put_int32(image, 10, 66)
+  let info = phone_bitmap()
+  for i in 0..52
+    put_byte(image, 14 + i, get_byte(info, i))
+  let data = bytes(frame_size)
+  copy_from(data, pixels, frame_size)
+  let file: [int] = []
+  for i in 0..66
+    push(file, get_byte(image, i))
+  for i in 0..frame_size
+    push(file, get_byte(data, i))
+  try write_bytes(path, file)
+
+fn paint_phone(state: int) -> int
+  let window = load_at(state + its_window)
+  let dc = get_dc(window)
+  if dc == 0
+    return -1
+  let rows = draw_frame(dc, 0, 0, phone_width, phone_height, 0, 0, 0, phone_height, load_at(state + its_pixels), phone_bitmap(), 0)
+  release_dc(window, dc)
+  if rows == 0
+    return -1
+  return 0
+
+# A STATIC control treats the title bar as client input. Give Windows its
+# normal top-level hit testing so X closes the window instead of sending a tap.
+fn open_phone(style: int, width: int, height: int) -> int
+  let app = current_module(0)
+  let name = wide("NoirBoxPhone")
+  let info = bytes(80)
+  put_int32(info, 0, 80)
+  put_whole(info, 8, procedure(loaded_module(wide("user32.dll")), "DefWindowProcW"))
+  put_whole(info, 24, app)
+  put_whole(info, 40, system_cursor(0, 32512))
+  put_whole(info, 64, buffer_address(name, name, 0))
+  register_phone(info)
+  return make_window(0, name, wide("NoirBox"), style, 40, 30, width, height, 0, 0, app, 0)
+
+fn post_phone(state: int) -> int
+  if load_at(state + its_lock) == 0
+    return -22
+  store_at(state + its_lock, 0)
+  if load_at(state + its_window) == 0
+    let path = environment("NOIRBOX_FRAME")
+    if path != ""
+      save_frame(path, load_at(state + its_pixels)) else wrong
+        say(2, wrong.message)
+        finish(state, 1)
+        return -1
+      finish(state, 0)
+      return 0
+    # A fixed client area and the system's built-in window procedure.
+    let style = 281542656  # WS_VISIBLE | WS_CAPTION | WS_SYSMENU
+    let rect = bytes(16)
+    put_int32(rect, 8, phone_width)
+    put_int32(rect, 12, phone_height)
+    size_window(rect, style, 0)
+    let window = open_phone(style, get_int32(rect, 8) - get_int32(rect, 0), get_int32(rect, 12) - get_int32(rect, 4))
+    if window == 0
+      say(2, "noirbox: Windows could not open the phone window")
+      finish(state, 1)
+      return -1
+    store_at(state + its_window, window)
+  return paint_phone(state)
+
+# One pending message at a time. Leave the rest in the Windows queue until
+# Android consumes this one so a button-up cannot replace its button-down.
+const key_file = 1048577
+const key_ident = 256
+const key_size = 264
+const key_packet = 272
+const key_high = 288
+const touch_ident = 296
+const touch_ready = 304
+const touch_down = 312
+const touch_event = 320  # action, signed x, signed y, timestamp in ns
+
+library "user32.dll"
+  fn translate_key(msg: bytes) -> int32 = "TranslateMessage"
+  fn held_key(key: int32) -> int32 = "GetKeyState"
+  fn capture_mouse(window: int) -> int = "SetCapture"
+  fn release_mouse() -> int32 = "ReleaseCapture"
+
+fn phone_character(state: int, unit: int) -> bool
+  let high = load_at(state + key_high)
+  store_at(state + key_high, 0)
+  if unit < 32 or unit == 127
+    return false
+  if unit >= 55296 and unit < 56320
+    store_at(state + key_high, unit)
+    return false
+  let word = read_utf16le(slice_int(unit), 0, 1)
+  if high != 0 and unit >= 56320 and unit < 57344
+    word = read_utf16le(slice_int(high + unit * 65536), 0, 2)
+  let packet = bytes(16)
+  put_int32(packet, 0, 1)
+  put_int32(packet, 4, length(word))
+  for i in 0..length(word)
+    put_byte(packet, 8 + i, word[i])
+  copy_to(state + key_packet, packet, 16)
+  store_at(state + key_size, 8 + length(word))
+  return true
+
+fn android_key(vk: int) -> int
+  if vk >= 112 and vk <= 123
+    return vk - 112 + 131
+  if vk >= 65 and vk <= 90
+    return vk - 65 + 29
+  if vk >= 48 and vk <= 57
+    return vk - 48 + 7
+  let at = find([8, 9, 13, 16, 17, 27, 32, 33, 34, 35, 36, 37, 38, 39, 40, 45, 46], vk)
+  if at < 0
+    return 0
+  return [67, 61, 66, 59, 113, 111, 62, 92, 93, 123, 122, 21, 19, 22, 20, 124, 112][at]
+
+fn phone_key(state: int, key: int, flags: int)
+  store_at(state + key_packet, 4 + shift_left(8, 32))
+  store_at(state + key_packet + 8, key + shift_left(flags, 32))
+  store_at(state + key_size, 16)
+
+fn phone_touch(state: int, action: int, point: int)
+  let event = state + touch_event
+  store_at(event, action)
+  store_at(event + 8, bit_xor(bit_and(point, 65535), 32768) - 32768)
+  store_at(event + 16, bit_xor(bit_and(shift_right(point, 16), 65535), 32768) - 32768)
+  store_at(event + 24, clock() * 1000)
+  store_at(state + touch_ready, 1)
+
+fn phone_input(state: int, window: int, msg: bytes) -> bool
+  let kind = get_int32(msg, 8)
+  let value = u64_le(msg, 16)
+  let detail = u64_le(msg, 24)
+  if load_at(state + key_ident) != 0
+    if kind == 258
+      return phone_character(state, value)
+    if kind == 256 or kind == 257
+      let flags = 0
+      if bit_and(held_key(16), 32768) != 0
+        flags += 1
+      if bit_and(held_key(17), 32768) != 0
+        flags += 4
+      if kind == 256
+        translate_key(msg)
+        flags += 256
+        if bit_and(detail, 1073741824) != 0
+          flags += 512
+      let key = android_key(value)
+      if key != 0
+        phone_key(state, key, flags)
+        return true
+  if load_at(state + touch_ident) == 0
+    return false
+  # WM_LBUTTONDOWN and WM_LBUTTONDBLCLK both start a touch.
+  if kind == 513 or kind == 515
+    capture_mouse(window)
+    store_at(state + touch_down, 1)
+    phone_touch(state, 0, detail)
+    return true
+  if load_at(state + touch_down) != 0
+    if kind == 512
+      phone_touch(state, 2, detail)
+      return true
+    # Release on button up, cancel on lost capture or focus.
+    if kind == 514 or kind == 533 or kind == 8
+      store_at(state + touch_down, 0)
+      if kind != 533
+        release_mouse()
+      if kind == 514
+        phone_touch(state, 1, detail)
+      else
+        phone_touch(state, 3, 0)
+      return true
+  return false
+
+
+fn pump_phone(state: int) -> bool
+  let window = load_at(state + its_window)
+  if window == 0
+    return true
+  let msg = bytes(48)
+  # PeekMessage can deliver a sent close even when the queue is empty.
+  while true
+    let queued = get_message(msg, window, 0, 0, 1)
+    if still_open(window) == 0
+      break
+    if queued == 0
+      return true
+    if phone_input(state, window, msg)
+      return true
+    dispatch_message(msg)
+    if still_open(window) == 0
+      break
+    if get_int32(msg, 8) == 15
+      paint_phone(state)
+  store_at(state + its_window, 0)
+  finish(state, 0)
+  return false
+
+
+fn phone_start(state: int) -> int
+  let loop_at = state + its_looper
+  if load_at(loop_at) != 0
+    return loop_at
+  let files = load_at(state + its_pipe)
+  if files == 0
+    return 0
+  let area = state + its_area
+  store_at(area, 0)
+  store_at(area + 8, phone_width + shift_left(phone_height, 32))
+  # show, window created, content rectangle, focus
+  let events = [0, 0, 7, state + its_screen, 13, area, 6, 1]
+  push(events, 11, state + touch_event)
+  let packet = bytes(length(events) * 8)
+  for i, value in events
+    put_whole(packet, i * 8, value)
+  if send_events(shift_right(files, 32), packet, length(packet)) != length(packet)
+    return 0
+  store_at(loop_at, 1)
+  return loop_at
+
+fn phone_poll(state: int, timeout: int, fd: int, events: int, data: int) -> int
+  let registered = load_at(state + its_ident)
+  if registered == 0
+    return -4
+  let file = low_half(load_at(state + its_pipe))
+  let available = bytes(4)
+  let handle = file_handle(file)
+  let started = clock()
+  while true
+    if load_at(state + touch_ready) == 0 and load_at(state + key_size) == 0
+      if not pump_phone(state)
+        return -4
+    if load_at(state + touch_ready) == 1
+      return load_at(state + touch_ident) - 1
+    if load_at(state + key_size) > 0
+      return load_at(state + key_ident) - 1
+    if peek_pipe(handle, 0, 0, 0, available, 0) == 0
+      return -4
+    if u32_le(available, 0) > 0
+      if fd != 0
+        copy_to(fd, slice_int(file), 4)
+      if events != 0
+        copy_to(events, slice_int(1), 4)
+      if data != 0
+        store_at(data, load_at(state + its_data))
+      return registered - 1
+    if timeout >= 0 and clock() - started >= timeout * 1000
+      return -3
+    sleep_ms(1)
+  return -4
+
+fn slice_int(value: int) -> bytes
+  let out = bytes(4)
+  put_int32(out, 0, value)
+  return out
+
+
 fn bionic_call(state: int, name: text, v: bytes) -> int
   let a = u64_le(v, 0)
   let b = u64_le(v, 8)
   let c = u64_le(v, 16)
   let d = u64_le(v, 24)
   let heap = load_at(state + its_heap)
+  if name == "getpid"
+    return own_number()
+  if name == "uname"
+    let facts = bytes(390)
+    for i, word in ["Linux", "noirbox", "0.0.0-noirbox", "NoirBox", "x86_64", "localdomain"]
+      for j in 0..length(word)
+        put_byte(facts, i * 65 + j, word[j])
+    copy_to(a, facts, 390)
+    return 0
+  if name == "dlopen"
+    # No dynamically loaded Android libraries. Let Noice use its software path.
+    return 0
+  if name == "mmap"
+    return with_errno(state, linux_map(state, b, low_half(c), low_half(d)))
+  if name == "munmap"
+    return with_errno(state, linux_unmap(state, a, b))
+  if name == "mprotect"
+    return with_errno(state, linux_call(state, 10, a, b, c, 0))
+  if name == "madvise"
+    return with_errno(state, linux_call(state, 28, a, b, c, 0))
+  if name == "wmemset"
+    # Android wchar_t is 32 bits, Windows wchar_t is 16.
+    let chunk = bytes(min(c, 4096) * 4)
+    fill_int32(chunk, 0, length(chunk) // 4, low_half(b))
+    let done = 0
+    while done < c
+      let count = min(c - done, 4096)
+      copy_to(a + done * 4, chunk, count * 4)
+      done += count
+    return a
+  if name == "ANativeWindow_lock" or name == "ANativeWindow_unlockAndPost"
+    if a != state + its_screen
+      return -22
+    if name == "ANativeWindow_lock"
+      return lock_phone(state, b)
+    return post_phone(state)
+  if name == "chmod"
+    if a == 0
+      return with_errno(state, -14)
+    # The CRT represents owner read/write bits, not Unix groups or ACLs.
+    if c_chmod(wide(text_from(a, "")), bit_and(b, 384)) != 0
+      return with_errno(state, failed())
+    return 0
+  if name == "access"
+    return with_errno(state, file_call(269, -100, a, b, 0))
+  # No symlink resolution yet. Noice falls back to the original path.
+  if name == "realpath"
+    store_at(state + its_errno, 38)
+    return 0
+  if name == "readlink"
+    return with_errno(state, -38)
+  if name == "rename"
+    return with_errno(state, linux_call(state, 264, -100, a, -100, b))
+  if name == "renameat"
+    return with_errno(state, linux_call(state, 264, a, b, c, d))
+  if name == "AInputQueue_attachLooper"
+    if a == state + touch_event and b == state + its_looper and d == 0
+      store_at(state + touch_ident, low_half(c) + 1)
+    return 0
+  if name == "AInputQueue_detachLooper"
+    store_at(state + touch_ident, 0)
+    store_at(state + touch_ready, 0)
+    return 0
+  if name == "AInputQueue_getEvent"
+    if load_at(state + touch_ready) != 1 or b == 0
+      return -11
+    store_at(b, state + touch_event)
+    store_at(state + touch_ready, 2)
+    return 0
+  if name == "AInputQueue_finishEvent"
+    store_at(state + touch_ready, 0)
+    return 0
+  if name == "AInputQueue_preDispatchEvent" or name == "AMotionEvent_getHistorySize" or name == "AMotionEvent_getPointerId"
+    return 0
+  if name == "AInputEvent_getType"
+    return 2
+  if name == "AMotionEvent_getPointerCount"
+    return 1
+  if name == "AMotionEvent_getAction"
+    return load_at(state + touch_event)
+  if name == "AMotionEvent_getEventTime"
+    return load_at(state + touch_event + 24)
+  if name == "read" and low_half(a) == key_file
+    let count = load_at(state + key_size)
+    if count == 0
+      return with_errno(state, -11)
+    if c < count
+      return with_errno(state, -22)
+    move_memory(b, state + key_packet, count)
+    store_at(state + key_size, 0)
+    return count
+  if name == "write" and low_half(a) == key_file
+    # The host has a physical keyboard. No soft keyboard needs to open.
+    return c
+
+  if name == "ALooper_prepare"
+    return phone_start(state)
+  if name == "ALooper_addFd" or name == "ALooper_removeFd"
+    if a != state + its_looper or load_at(a) == 0
+      return -1
+    if low_half(b) == key_file
+      if name == "ALooper_removeFd"
+        let was = load_at(state + key_ident)
+        store_at(state + key_ident, 0)
+        store_at(state + key_high, 0)
+        store_at(state + key_size, 0)
+        return min(1, was)
+      if low_half(c) < 0 or low_half(d) != 1 or u64_le(v, 32) != 0
+        return -1
+      store_at(state + key_ident, low_half(c) + 1)
+      return 1
+    let matches = low_half(b) == low_half(load_at(state + its_pipe))
+    if name == "ALooper_removeFd"
+      if not matches or load_at(state + its_ident) == 0
+        return 0
+      store_at(state + its_ident, 0)
+      return 1
+    if not matches or low_half(c) < 0 or low_half(d) != 1 or u64_le(v, 32) != 0
+      return -1
+    store_at(state + its_ident, low_half(c) + 1)
+    store_at(state + its_data, u64_le(v, 40))
+    return 1
+  if name == "ALooper_pollOnce"
+    return phone_poll(state, low_half(a), b, c, d)
+  # One fixed, light-mode virtual phone. No assets supply overrides yet.
+  if name == "AConfiguration_new"
+    return heap_take(heap, 8, 8)
+  if name == "AConfiguration_fromAssetManager"
+    return 0
+  if name == "AConfiguration_getDensity"
+    return 160
+  if name == "AConfiguration_getUiModeNight"
+    return 1
+  if name == "AConfiguration_getLanguage" or name == "AConfiguration_getCountry"
+    let code = "en"
+    if name == "AConfiguration_getCountry"
+      code = "US"
+    for i in 0..2
+      fill_memory(b + i, 1, code[i])
+    return 0
+  if name == "ANativeWindow_getWidth"
+    return phone_width
+  if name == "ANativeWindow_getHeight"
+    return phone_height
+  if name == "ANativeWindow_setBuffersGeometry"
+    if a != state + its_screen or low_half(b) != 0 or low_half(c) != 0 or (low_half(d) != 1 and low_half(d) != 2)
+      return -22
+    store_at(a, low_half(d))
+    return 0
+
   if name == "malloc"
     return heap_take(heap, 0, a)
   if name == "calloc"
@@ -400,7 +1040,7 @@ fn bionic_call(state: int, name: text, v: bytes) -> int
     if a == 0
       return heap_take(heap, 0, b)
     return heap_resize(heap, 0, a, b)
-  if name == "free"
+  if name == "free" or name == "AConfiguration_delete"
     if a != 0
       heap_free(heap, 0, a)
     return 0
@@ -416,6 +1056,8 @@ fn bionic_call(state: int, name: text, v: bytes) -> int
     return compare_memory(a, b, c)
   if name == "getenv"
     return guest_getenv(state, a)
+  if name == "setenv"
+    return with_errno(state, guest_setenv(state, a, b, c))
   if name == "nanosleep"
     return with_errno(state, guest_sleep(a))
   if name == "arc4random_buf"
@@ -433,8 +1075,46 @@ fn bionic_call(state: int, name: text, v: bytes) -> int
     return 0
   if name == "__errno" or name == "__errno_location"
     return state + its_errno
+  if name == "strerror"
+    return c_error_text(low_half(a))
+  if name == "open" or name == "open64"
+    return with_errno(state, linux_call(state, 257, -100, a, b, c))
+  if name == "openat" or name == "openat64"
+    return with_errno(state, linux_call(state, 257, a, b, c, d))
+  if name == "mkdir"
+    return with_errno(state, linux_call(state, 83, a, b, 0, 0))
+  if name == "mkdirat"
+    return with_errno(state, linux_call(state, 258, a, b, c, 0))
+  if name == "stat" or name == "stat64"
+    return with_errno(state, linux_call(state, 4, a, b, 0, 0))
+  if name == "fstat" or name == "fstat64"
+    return with_errno(state, linux_call(state, 5, a, b, 0, 0))
+  if name == "fstatat" or name == "fstatat64"
+    return with_errno(state, linux_call(state, 262, a, b, c, d))
+  if name == "remove"
+    if a != 0 and is_directory(text_from(a, ""))
+      return with_errno(state, linux_call(state, 84, a, 0, 0, 0))
+    return with_errno(state, linux_call(state, 87, a, 0, 0, 0))
+  if name == "unlink"
+    return with_errno(state, linux_call(state, 87, a, 0, 0, 0))
+  if name == "rmdir"
+    return with_errno(state, linux_call(state, 84, a, 0, 0, 0))
+  if name == "unlinkat"
+    return with_errno(state, linux_call(state, 263, a, b, c, 0))
   if name == "read"
     return with_errno(state, linux_call(state, 0, a, b, c, 0))
+  if name == "pread" or name == "pread64"
+    return with_errno(state, linux_call(state, 17, a, b, c, d))
+  if name == "poll"
+    return with_errno(state, poll_network(state, a, b, low_half(c)))
+  if name == "setsockopt" or name == "getsockopt"
+    return with_errno(state, socket_option(state, low_half(a), low_half(b), low_half(c), d, u64_le(v, 32), name == "setsockopt"))
+  if name == "recv"
+    return with_errno(state, socket_io(state, 45, low_half(a), b, c, low_half(d)))
+  if (name == "send" or name == "sendto") and low_half(a) != log_socket
+    if name == "sendto" and u64_le(v, 32) != 0
+      return with_errno(state, -95)
+    return with_errno(state, socket_io(state, 44, low_half(a), b, c, low_half(d)))
   if name == "write" or name == "send" or name == "sendto"
     return with_errno(state, linux_call(state, 1, a, b, c, 0))
   if name == "close"
@@ -462,8 +1142,9 @@ fn bionic_call(state: int, name: text, v: bytes) -> int
     say(1, text_from(c, ""))
     return 1
   if name == "__system_property_get"
-    # No property is set, which is an empty text.
     fill_memory(b, 1, 0)
+    if text_from(a, "") == "net.dns1"
+      return android_dns(b)
     return 0
   say(2, f"noirbox: the program called {name}, which isn't there yet")
   finish(state, 127)
@@ -793,6 +1474,27 @@ fn run_in(data: bytes, info: ElfInfo, span: Span, argv: [text], folder: text, en
     put_byte(machine, its_stubs + i, b)
   let imports: {text: int} = {}
   for i, name in info.imports
+    # Noice imports this from the very libmain.so that Noira built for the app.
+    if folder != "" and name == "android_app"
+      let value = try export_at(data, info, name)
+      if value < span.from or value >= span.from + span.size
+        fail "android_app is outside the program"
+      imports[name] = base + (value - span.from)
+      continue
+    # NDK motion coordinates return a float in xmm0. Convert the signed
+    # client coordinate from the event in rdi (cvtsi2ss xmm0, [rdi+offset]).
+    if name == "AMotionEvent_getX" or name == "AMotionEvent_getY"
+      let at = its_imports + i * import_size
+      let code: [int] = []
+      emit(code, "f3 0f 2a 47")
+      let offset = 8
+      if name == "AMotionEvent_getY"
+        offset = 16
+      push(code, offset, 195)
+      for j, byte in code
+        put_byte(machine, at + j, byte)
+      imports[name] = state + at
+      continue
     # mov r11, the address of its name; jmp common
     let own: [int] = []
     let name_at = heap_take(heap, 8, length(name) + 1)
@@ -822,6 +1524,7 @@ fn run_in(data: bytes, info: ElfInfo, span: Span, argv: [text], folder: text, en
   put_whole(machine, its_entry, base + entry)
   let env = guest_environment()
   if folder != ""
+    push(env, f"NOIRA_KEYS={key_file}")
     # A library has no first stack, so the variables are laid out the same way in the heap.
     let size = length(first_stack([], env, 0))
     let block = heap_take(heap, 0, size)
@@ -854,6 +1557,11 @@ fn run_in(data: bytes, info: ElfInfo, span: Span, argv: [text], folder: text, en
     fail "Windows doesn't tell this program about faults"
   call_once(state, state, 1, 8, state + its_stubs)
   remove_handler(handler)
+  end_network(state)
+  end_folders(state)
+  close_phone_pipes(state)
+  if load_at(state + its_window) != 0
+    drop_window(load_at(state + its_window))
   go_to_folder(before)
   let note = load_at(state + its_maps)
   while note != 0

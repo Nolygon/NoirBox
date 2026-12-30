@@ -1,0 +1,143 @@
+# Open folders and what is in them, because the C library of Windows opens only files. All names are read when the guest opens the folder.
+use bytes_io
+use run_elf
+
+library "kernel32.dll"
+  fn path_kind(path: bytes) -> int32 = "GetFileAttributesW"
+  fn first_name(pattern: bytes, out: bytes) -> int = "FindFirstFileW"
+  fn next_name(search: int, out: bytes) -> int32 = "FindNextFileW"
+  fn end_names(search: int) -> int32 = "FindClose"
+  fn from_wide(kind: int32, how: int32, source: bytes, size: int32, to: bytes, room: int32, other: int, used: int) -> int32 = "WideCharToMultiByte"
+
+const first_folder = 1050000
+const folder_limit = 256
+
+# One of them in the heap: the next one, its number, how far the guest has read, how many bytes there are, and `struct stat`. Then the bytes.
+const folder_number = 8
+const folder_at = 16
+const folder_size = 24
+const folder_stat = 32
+const folder_names = 176
+
+fn folder_file(fd: int) -> bool
+  return fd >= first_folder and fd < first_folder + folder_limit
+
+fn is_directory(path: text) -> bool
+  let kind = path_kind(wide(path))
+  return kind != -1 and bit_and(kind, 16) != 0
+
+fn folder_of(state: int, fd: int) -> int
+  let at = load_at(state + its_folders)
+  while at != 0 and load_at(at + folder_number) != fd
+    at = load_at(at)
+  return at
+
+# `struct linux_dirent64` for each name, as Linux gives them.
+fn folder_entries(path: text) -> [int] or mistake
+  let about = bytes(592)
+  let search = first_name(wide(path + "/*"), about)
+  if search == -1
+    fail "the folder can't be read"
+  let out: [int] = []
+  let count = 0
+  while true
+    let name = bytes(1040)
+    # The name begins at 44 and has at most 260 letters with the zero behind it.
+    let source = slice(about, 44, 564)
+    let size = from_wide(65001, 0, source, -1, name, 1040, 0, 0)
+    if size > 1
+      count += 1
+      let whole = (19 + size + 7) // 8 * 8
+      let kind = 8
+      if bit_and(get_int32(about, 0), 16) != 0
+        kind = 4
+      emit_int(out, count, 8)
+      emit_int(out, count, 8)
+      emit_int(out, whole, 2)
+      push(out, kind)
+      for i in 0..whole - 19
+        if i < size
+          push(out, get_byte(name, i))
+        else
+          push(out, 0)
+    if next_name(search, about) == 0
+      break
+  end_names(search)
+  return out
+
+fn open_folder(state: int, given: text, how: int) -> int
+  # Only for reading.
+  if bit_and(how, 3) != 0
+    return -21
+  let path = given
+  while length(path) > 1 and (ends_with(path, "/") or ends_with(path, "\\"))
+    path = slice(path, 0, length(path) - 1)
+  let fd = first_folder
+  while fd < first_folder + folder_limit and folder_of(state, fd) != 0
+    fd += 1
+  if fd == first_folder + folder_limit
+    return -24
+  let entries = folder_entries(path) else problem
+    return -13
+  let at = heap_take(load_at(state + its_heap), 8, folder_names + length(entries))
+  if at == 0
+    return -12
+  let all = bytes(length(entries))
+  for i, one in entries
+    put_byte(all, i, one)
+  copy_to(at + folder_names, all, length(all))
+  # A mode of a folder that everybody can look into, for a disk that says nothing about itself.
+  store_at(at + folder_stat + 16, 1)
+  store_at(at + folder_stat + 24, 16877)
+  let info = bytes(56)
+  if c_path_info(wide(path), info) == 0
+    file_info(info, at + folder_stat)
+  store_at(at + folder_number, fd)
+  store_at(at + folder_size, length(all))
+  store_at(at, load_at(state + its_folders))
+  store_at(state + its_folders, at)
+  return fd
+
+fn close_folder(state: int, fd: int) -> int
+  let before = state + its_folders
+  while load_at(before) != 0
+    let at = load_at(before)
+    if load_at(at + folder_number) == fd
+      store_at(before, load_at(at))
+      heap_free(load_at(state + its_heap), 0, at)
+      return 0
+    before = at
+  return -9
+
+fn end_folders(state: int)
+  while load_at(state + its_folders) != 0
+    close_folder(state, load_at(load_at(state + its_folders) + folder_number))
+
+# Read, close, `fstat` and `getdents64` for such a folder.
+fn folder_call(state: int, number: int, fd: int, out: int, room: int) -> int
+  let at = folder_of(state, fd)
+  if at == 0
+    return -9
+  if number == 3
+    return close_folder(state, fd)
+  if number == 0
+    return -21
+  if out == 0
+    return -14
+  if number == 5
+    move_memory(out, at + folder_stat, 144)
+    return 0
+  let from = load_at(at + folder_at)
+  let end = load_at(at + folder_size)
+  let to = from
+  while to < end
+    # Only whole ones.
+    let next = to + bit_and(load_at(at + folder_names + to + 16), 65535)
+    if next - from > room
+      break
+    to = next
+  if to == from and from < end
+    return -22
+  move_memory(out, at + folder_names + from, to - from)
+  store_at(at + folder_at, to)
+  return to - from

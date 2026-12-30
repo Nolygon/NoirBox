@@ -1,0 +1,233 @@
+# Outbound sockets for the Android browser. Descriptors belong to one guest,
+# since a 64-bit Windows SOCKET cannot be passed as a Bionic file number.
+use bytes_io
+use run_elf
+
+library "ws2_32.dll"
+  fn start_winsock(version: int32, info: bytes) -> int32 = "WSAStartup"
+  fn end_winsock() -> int32 = "WSACleanup"
+  fn socket_error() -> int32 = "WSAGetLastError"
+  fn win_socket(family: int32, kind: int32, protocol: int32) -> int = "socket"
+  fn win_close(s: int) -> int32 = "closesocket"
+  fn win_change(s: int, how: int32, value: bytes) -> int32 = "ioctlsocket"
+  fn win_connect(s: int, address: bytes, size: int32) -> int32 = "connect"
+  fn win_send(s: int, data: int, size: int32, flags: int32) -> int32 = "send"
+  fn win_recv(s: int, data: int, size: int32, flags: int32) -> int32 = "recv"
+  fn win_poll(items: bytes, count: int32, timeout: int32) -> int32 = "WSAPoll"
+  fn win_get_option(s: int, level: int32, name: int32, value: bytes, size: bytes) -> int32 = "getsockopt"
+  fn win_set_option(s: int, level: int32, name: int32, value: int, size: int32) -> int32 = "setsockopt"
+
+library "iphlpapi.dll"
+  fn network_params(info: bytes, size: bytes) -> int32 = "GetNetworkParams"
+
+const first_socket = 1048600
+const socket_limit = 512
+
+fn linux_network_error(code: int) -> int
+  if code == 0
+    return 0
+  if code == 10035
+    return 11
+  if code == 10036
+    return 115
+  if code == 10037
+    return 114
+  if code >= 10038 and code <= 10061
+    return code - 10038 + 88
+  if code == 10065
+    return 113
+  if code == 10004 or code == 10013 or code == 10014 or code == 10022 or code == 10024
+    return code - 10000
+  return 5
+
+fn socket_result(result: int) -> int
+  if result < 0
+    return -linux_network_error(socket_error())
+  return result
+
+fn network_file(fd: int) -> bool
+  return fd >= first_socket and fd < first_socket + socket_limit
+
+fn socket_at(state: int, fd: int) -> int
+  let table = load_at(state + its_network)
+  if table == 0 or not network_file(fd)
+    return -1
+  return load_at(table + (fd - first_socket) * 8) - 1
+
+fn new_socket(state: int, family: int, flags: int, protocol: int) -> int
+  if family != 2 and family != 10
+    return -97
+  let kind = bit_and(flags, 15)
+  if kind != 1 and kind != 2 or bit_and(flags, 524288 + 2048 + 15) != flags
+    return -22
+  let table = load_at(state + its_network)
+  if table == 0
+    if start_winsock(514, bytes(512)) != 0
+      return -100
+    table = heap_take(load_at(state + its_heap), 8, socket_limit * 8)
+    if table == 0
+      end_winsock()
+      return -12
+    store_at(state + its_network, table)
+  let domain = family
+  if family == 10
+    domain = 23
+  for i in 0..socket_limit
+    let slot = table + i * 8
+    if load_at(slot) != 0
+      continue
+    let s = win_socket(domain, kind, protocol)
+    if s == -1
+      return -linux_network_error(socket_error())
+    if bit_and(flags, 2048) != 0 and win_change(s, -2147195266, slice_int(1)) != 0
+      let error = linux_network_error(socket_error())
+      win_close(s)
+      return -error
+    store_at(slot, s + 1)
+    return first_socket + i
+  return -24
+
+fn end_network(state: int)
+  let table = load_at(state + its_network)
+  if table == 0
+    return
+  for i in 0..socket_limit
+    let value = load_at(table + i * 8)
+    if value != 0
+      win_close(value - 1)
+  heap_free(load_at(state + its_heap), 0, table)
+  store_at(state + its_network, 0)
+  end_winsock()
+
+fn socket_io(state: int, call: int, fd: int, at: int, count: int, flags: int) -> int
+  let s = socket_at(state, fd)
+  if s == -1
+    return -9
+  if call == 3
+    if win_close(s) != 0
+      return -linux_network_error(socket_error())
+    store_at(load_at(state + its_network) + (fd - first_socket) * 8, 0)
+    return 0
+  if at == 0 and count != 0
+    return -14
+  if call == 42
+    if count != 16 and count != 28
+      return -22
+    let address = bytes(count)
+    copy_from(address, at, count)
+    if u16_le(address, 0) == 10 and count == 28
+      put_byte(address, 0, 23)
+    else if u16_le(address, 0) != 2 or count != 16
+      return -97
+    if win_connect(s, address, count) == 0
+      return 0
+    let code = socket_error()
+    if code == 10035
+      return -115
+    return -linux_network_error(code)
+  if count < 0 or count > 2147483647
+    return -22
+  if call == 0 or call == 45
+    if call == 45 and flags != 0
+      return -95
+    return socket_result(win_recv(s, at, count, 0))
+  if call == 1 or call == 44
+    # MSG_NOSIGNAL needs no action on Windows.
+    if call == 44 and flags != 0 and flags != 16384
+      return -95
+    return socket_result(win_send(s, at, count, 0))
+  return -95
+
+fn socket_option(state: int, fd: int, level: int, option: int, value: int, size: int, sets: bool) -> int
+  let s = socket_at(state, fd)
+  if s == -1
+    return -9
+  if value == 0
+    return -14
+  if sets and level == 6 and option == 1 and size == 4
+    return socket_result(win_set_option(s, 6, 1, value, 4))
+  if not sets and level == 1 and option == 4
+    if size == 0
+      return -14
+    let room = bytes(4)
+    copy_from(room, size, 4)
+    if u32_le(room, 0) < 4
+      return -22
+    let result = bytes(4)
+    let used = slice_int(4)
+    if win_get_option(s, 65535, 4103, result, used) != 0
+      return -linux_network_error(socket_error())
+    copy_to(value, slice_int(linux_network_error(get_int32(result, 0))), 4)
+    copy_to(size, used, 4)
+    return 0
+  return -92
+
+fn poll_network(state: int, at: int, count: int, timeout: int) -> int
+  if count < 0 or count > 4096
+    return -22
+  if count > 0 and at == 0
+    return -14
+  let list = bytes(count * 8)
+  let native = bytes(count * 16)
+  if count > 0
+    copy_from(list, at, length(list))
+  let ids: [int] = []
+  let ready = 0
+  for i in 0..count
+    let fd = get_int32(list, i * 8)
+    let wants = u16_le(list, i * 8 + 4)
+    put_byte(list, i * 8 + 6, 0)
+    put_byte(list, i * 8 + 7, 0)
+    if fd < 0
+      continue
+    let s = socket_at(state, fd)
+    if s < 0
+      put_byte(list, i * 8 + 6, 32)
+      ready += 1
+      continue
+    let offset = length(ids) * 16
+    push(ids, i)
+    put_whole(native, offset, s)
+    if bit_and(wants, 1) != 0
+      put_byte(native, offset + 9, 3)
+    if bit_and(wants, 4) != 0
+      put_byte(native, offset + 8, 16)
+  let wait = timeout
+  if ready != 0
+    wait = 0
+  if length(ids) == 0
+    if wait != 0
+      sleep_ms(max(wait, -1))
+  else
+    if win_poll(native, length(ids), wait) < 0
+      return -linux_network_error(socket_error())
+    for j, i in ids
+      let flags = u16_le(native, j * 16 + 10)
+      let out = 0
+      if bit_and(flags, 768) != 0
+        out += 1
+      if bit_and(flags, 16) != 0
+        out += 4
+      # ERR, HUP and NVAL occupy the lowest three bits on Windows.
+      out += bit_and(flags, 7) * 8
+      if out != 0
+        ready += 1
+        put_byte(list, i * 8 + 6, out)
+  if count > 0
+    copy_to(at, list, length(list))
+  return ready
+
+fn android_dns(out: int) -> int
+  # First IPv4 server in the Windows FIXED_INFO list on x64.
+  let info = bytes(65536)
+  if network_params(info, slice_int(length(info))) != 0
+    return 0
+  let name = bytes(16)
+  for i in 0..15
+    let n = get_byte(info, 280 + i)
+    if n == 0
+      copy_to(out, name, i + 1)
+      return i
+    put_byte(name, i, n)
+  copy_to(out, name, 16)
+  return 15
