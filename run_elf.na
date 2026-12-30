@@ -150,7 +150,11 @@ fn say(file: int, what: text)
 fn failed() -> int
   let b = bytes(4)
   copy_from(b, c_mistake(), 4)
-  return -get_int32(b, 0)
+  let which = get_int32(b, 0)
+  for own, linux in {36: 35, 38: 36, 39: 37, 40: 38, 41: 39, 42: 84}
+    if which == own
+      return -linux
+  return -which
 
 fn page_rights(prot: int) -> int
   if bit_and(prot, 4) != 0
@@ -228,10 +232,7 @@ fn linux_time(which: int, out: int)
   put_whole(b, 8, nanoseconds)
   copy_to(out, b, 16)
 
-fn linux_open(folder: int, path: text, how: int, rights: int) -> int
-  # AT_FDCWD is the only folder that a path can start from.
-  if folder != -100 and not starts_with(path, "/")
-    return -9
+fn linux_open(path: text, how: int, rights: int) -> int
   # As they are, without changing line ends, and other programs don't get them.
   let flags = bit_or(bit_and(how, 3), 32768 + 128)
   for bit, own in {64: 256, 128: 1024, 512: 512, 1024: 8}
@@ -261,22 +262,58 @@ fn file_info(from: bytes, out: int) -> int
   copy_to(out, to, 144)
   return 0
 
-fn file_call(number: int, folder: int, at: int, value: int, flags: int) -> int
+# Into `out`, which has room for 4096 bytes, or into new memory. 0 when it isn't there.
+fn guest_real_path(state: int, at: int, out: int) -> int
+  let found = ""
+  if at != 0 and text_from(at, "") != ""
+    found = real_path_of(guest_path(state, -100, text_from(at, "")))
+  if found == "" or length(found) > 4095
+    store_at(state + its_errno, 2)
+    return 0
+  let to = out
+  if to == 0
+    to = heap_take(load_at(state + its_heap), 0, 4096)
+  if to == 0
+    store_at(state + its_errno, 12)
+    return 0
+  let b = bytes(length(found) + 1)
+  for i in 0..length(found)
+    put_byte(b, i, found[i])
+  copy_to(to, b, length(b))
+  return to
+
+fn file_call(state: int, number: int, folder: int, at: int, value: int, flags: int) -> int
   if at == 0
     return -14
-  let path = text_from(at, "")
-  if number == 257
-    return linux_open(folder, path, value, flags)
-  if folder != -100 and not starts_with(path, "/")
+  let given = text_from(at, "")
+  if given == ""
+    return -2
+  let path = guest_path(state, folder, given)
+  if path == ""
     return -9
+  if number == 257
+    if is_directory(path)
+      return open_folder(state, path, value)
+    # O_DIRECTORY
+    if bit_and(value, 65536) != 0 and path_kind(wide(path)) != -1
+      return -20
+    return linux_open(path, value, flags)
   let name = wide(path)
   if number == 262
-    if low_half(flags) != 0
+    # AT_SYMLINK_NOFOLLOW
+    let how = low_half(flags)
+    if how != 0 and how != 256
       return -22
+    if how == 256 and is_other_name(path)
+      link_info(value)
+      add_identity(path, link_itself, value)
+      return 0
     let info = bytes(56)
     if c_path_info(name, info) != 0
       return failed()
-    return file_info(info, value)
+    file_info(info, value)
+    add_identity(path, through_links, value)
+    return 0
   let result = 0
   if number == 269
     if bit_and(value, 7) != value
@@ -359,7 +396,7 @@ fn linux_call(state: int, number: int, a: int, b: int, c: int, d: int) -> int
           store_at(state + its_ident, 0)
     return 0
   if number == 4
-    return file_call(262, -100, a, b, 0)
+    return file_call(state, 262, -100, a, b, 0)
   if number == 5
     let info = bytes(56)
     if c_about(file, info) != 0
@@ -405,26 +442,19 @@ fn linux_call(state: int, number: int, a: int, b: int, c: int, d: int) -> int
     linux_time(low_half(a), b)
     return 0
   if number == 83
-    return file_call(258, -100, a, b, 0)
+    return file_call(state, 258, -100, a, b, 0)
   if number == 84 or number == 87
     if number == 84
-      return file_call(263, -100, a, 512, 0)
-    return file_call(263, -100, a, 0, 0)
-  if number == 257 and b != 0
-    let path = text_from(b, "")
-    if (file == -100 or starts_with(path, "/")) and is_directory(path)
-      return open_folder(state, path, c)
-    # O_DIRECTORY
-    if bit_and(c, 65536) != 0 and path_kind(wide(path)) != -1
-      return -20
+      return file_call(state, 263, -100, a, 512, 0)
+    return file_call(state, 263, -100, a, 0, 0)
   if number == 257 or number == 258 or number == 262 or number == 263 or number == 269
-    return file_call(number, file, b, c, d)
+    return file_call(state, number, file, b, c, d)
   if number == 264
     if b == 0 or d == 0
       return -14
     if file != -100 or low_half(c) != -100
       return -9
-    if move_path(wide(text_from(b, "")), wide(text_from(d, "")), 1) == 0
+    if move_path(wide(guest_path(state, -100, text_from(b, ""))), wide(guest_path(state, -100, text_from(d, ""))), 1) == 0
       let error = path_error()
       if error == 2 or error == 3
         return -2
@@ -920,15 +950,13 @@ fn bionic_call(state: int, name: text, v: bytes) -> int
     if a == 0
       return with_errno(state, -14)
     # The CRT represents owner read/write bits, not Unix groups or ACLs.
-    if c_chmod(wide(text_from(a, "")), bit_and(b, 384)) != 0
+    if c_chmod(wide(guest_path(state, -100, text_from(a, ""))), bit_and(b, 384)) != 0
       return with_errno(state, failed())
     return 0
   if name == "access"
-    return with_errno(state, file_call(269, -100, a, b, 0))
-  # No symlink resolution yet. Noice falls back to the original path.
+    return with_errno(state, file_call(state, 269, -100, a, b, 0))
   if name == "realpath"
-    store_at(state + its_errno, 38)
-    return 0
+    return guest_real_path(state, a, b)
   if name == "readlink"
     return with_errno(state, -38)
   if name == "rename"
@@ -1092,7 +1120,7 @@ fn bionic_call(state: int, name: text, v: bytes) -> int
   if name == "fstatat" or name == "fstatat64"
     return with_errno(state, linux_call(state, 262, a, b, c, d))
   if name == "remove"
-    if a != 0 and is_directory(text_from(a, ""))
+    if a != 0 and is_directory(guest_path(state, -100, text_from(a, "")))
       return with_errno(state, linux_call(state, 84, a, 0, 0, 0))
     return with_errno(state, linux_call(state, 87, a, 0, 0, 0))
   if name == "unlink"

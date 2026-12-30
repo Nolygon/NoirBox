@@ -9,10 +9,20 @@ library "kernel32.dll"
   fn end_names(search: int) -> int32 = "FindClose"
   fn from_wide(kind: int32, how: int32, source: bytes, size: int32, to: bytes, room: int32, other: int, used: int) -> int32 = "WideCharToMultiByte"
 
+  fn hold_path(path: bytes, rights: int32, share: int32, safety: int, how: int32, flags: int32, like: int) -> int = "CreateFileW"
+  fn held_info(held: int, out: bytes) -> int32 = "GetFileInformationByHandle"
+  fn held_path(held: int, out: bytes, room: int32, how: int32) -> int32 = "GetFinalPathNameByHandleW"
+  fn let_go(held: int) -> int32 = "CloseHandle"
+
+# FILE_FLAG_BACKUP_SEMANTICS, which folders need, and with FILE_FLAG_OPEN_REPARSE_POINT for a link itself.
+const through_links = 33554432
+const link_itself = 35651584
+
 const first_folder = 1050000
 const folder_limit = 256
 
-# One of them in the heap: the next one, its number, how far the guest has read, how many bytes there are, and `struct stat`. Then the bytes.
+# One of them in the heap: the next one, its number, how far the guest has read, how many bytes there are, and `struct stat`.
+# Then the bytes, and the path with a 0.
 const folder_number = 8
 const folder_at = 16
 const folder_size = 24
@@ -25,6 +35,81 @@ fn folder_file(fd: int) -> bool
 fn is_directory(path: text) -> bool
   let kind = path_kind(wide(path))
   return kind != -1 and bit_and(kind, 16) != 0
+
+# Whether it is a link or a junction to something else.
+fn is_other_name(path: text) -> bool
+  let kind = path_kind(wide(path))
+  return kind != -1 and bit_and(kind, 1024) != 0
+
+# The numbers of the disk and of the file, by which a guest tells whether two paths lead to the same. They stay 0 when Windows has none.
+fn add_identity(path: text, flags: int, out: int)
+  let held = hold_path(wide(path), 0, 7, 0, 3, flags, 0)
+  if held == -1
+    return
+  let about = bytes(52)
+  if held_info(held, about) != 0
+    let numbers = bytes(16)
+    put_int32(numbers, 0, get_int32(about, 28))
+    put_int32(numbers, 8, get_int32(about, 48))
+    put_int32(numbers, 12, get_int32(about, 44))
+    copy_to(out, numbers, 16)
+  let_go(held)
+
+# The one path that Windows has for it, after all links, as "/C:/Users": a guest goes up from there until it is at "/". "" when there is none.
+fn real_path_of(path: text) -> text
+  let held = hold_path(wide(path), 0, 7, 0, 3, through_links, 0)
+  if held == -1
+    return ""
+  let out = bytes(65536)
+  let count = held_path(held, out, 32767, 0)
+  let_go(held)
+  if count <= 0 or count >= 32767
+    return ""
+  let letters = bytes(count * 3 + 1)
+  let size = from_wide(65001, 0, out, count, letters, count * 3, 0, 0)
+  let found = replace(read_cstr(letters, 0, size + 1), "\\", "/")
+  # Not for the network, which has no letter.
+  if not starts_with(found, "//?/") or slice(found + "      ", 5, 6) != ":"
+    return ""
+  found = slice(found, 3, length(found))
+  if length(found) > 4 and ends_with(found, "/")
+    found = slice(found, 0, length(found) - 1)
+  return found
+
+# `struct stat` of a link itself.
+fn link_info(out: int) -> int
+  let info = bytes(144)
+  put_whole(info, 16, 1)
+  put_int32(info, 24, 41471)
+  copy_to(out, info, 144)
+  return 0
+
+# The path that a guest means when it starts from an open folder, or "" when that folder isn't open. -100 is AT_FDCWD.
+fn guest_path(state: int, folder: int, path: text) -> text
+  let own = "/proc/self/fd/"
+  if starts_with(path, own)
+    let rest = slice(path, length(own), length(path))
+    let number = split(rest, "/")[0]
+    let fd = int(number) else -1
+    let at = folder_of(state, fd)
+    if at == 0
+      return path
+    return folder_path(at) + slice(rest, length(number), length(rest))
+  # As `realpath` gives it.
+  if starts_with(path, "/") and slice(path + "   ", 2, 3) == ":"
+    if length(path) == 3
+      return slice(path, 1, 3) + "/"
+    return slice(path, 1, length(path))
+  if folder == -100 or path == "" or starts_with(path, "/") or slice(path + "  ", 1, 2) == ":"
+    return path
+  let at = folder_of(state, folder)
+  if at == 0
+    return ""
+  return folder_path(at) + "/" + path
+
+# It stands behind the names.
+fn folder_path(at: int) -> text
+  return text_from(at + folder_names + load_at(at + folder_size), "")
 
 fn folder_of(state: int, fd: int) -> int
   let at = load_at(state + its_folders)
@@ -79,19 +164,24 @@ fn open_folder(state: int, given: text, how: int) -> int
     return -24
   let entries = folder_entries(path) else problem
     return -13
-  let at = heap_take(load_at(state + its_heap), 8, folder_names + length(entries))
+  let at = heap_take(load_at(state + its_heap), 8, folder_names + length(entries) + length(path) + 1)
   if at == 0
     return -12
   let all = bytes(length(entries))
   for i, one in entries
     put_byte(all, i, one)
   copy_to(at + folder_names, all, length(all))
+  let where = bytes(length(path) + 1)
+  for i in 0..length(path)
+    put_byte(where, i, path[i])
+  copy_to(at + folder_names + length(all), where, length(where))
   # A mode of a folder that everybody can look into, for a disk that says nothing about itself.
   store_at(at + folder_stat + 16, 1)
   store_at(at + folder_stat + 24, 16877)
   let info = bytes(56)
   if c_path_info(wide(path), info) == 0
     file_info(info, at + folder_stat)
+  add_identity(path, through_links, at + folder_stat)
   store_at(at + folder_number, fd)
   store_at(at + folder_size, length(all))
   store_at(at, load_at(state + its_folders))
