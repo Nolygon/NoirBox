@@ -1,4 +1,5 @@
-# The `noirbox` command: says what a program or app is, whether it can run elsewhere, and runs int methods of DEX files.
+# The `noirbox` command: says what a program or app is, whether it can run elsewhere, runs int methods of DEX files, and runs
+# x86-64 programs for Linux and Android on Windows.
 use bytes_io
 use detect
 use zip
@@ -7,8 +8,9 @@ use android
 use linux
 use windows
 use apple
+use run_elf
 
-const noirbox_version = "0.0.1"
+const noirbox_version = "0.0.2"
 
 record Audit report="" findings:[AuditFinding]
 
@@ -30,6 +32,9 @@ fn main()
   else if words[0] == "dex"
     dex_command(rest) else problem
       stop(problem.message, 1)
+  else if words[0] == "run"
+    run_command(rest) else problem
+      stop(problem.message, 1)
   else if words[0] == "platforms" and length(rest) == 0
     print(platforms())
   else
@@ -39,10 +44,14 @@ fn usage() -> text
   let out = "usage: noirbox inspect FILE"
   out += "\n       noirbox audit [--api N] FILE"
   out += "\n       noirbox dex FILE.dex|APP.apk [--exec Class.method [INT...]]"
+  out += "\n       noirbox run PROGRAM.elf [WORD...]"
+  out += "\n       noirbox run APP.apk"
   out += "\n       noirbox platforms"
   out += "\n       noirbox --version | -v"
   out += "\n       noirbox --help | -h"
   out += "\n\naudit exits with 1 when it finds an error, and 2 when the command is wrong."
+  out += "\nrun needs Windows and a program or app for x86_64 that Noira built, and exits with the code of the program."
+  out += "\nIt is no sandbox: the program can do whatever you can."
   return out
 
 fn stop(message: text, code: int)
@@ -174,16 +183,31 @@ fn dex_command(words: [text]) or mistake
     stop("error: " + result.error, 1)
   print(f"result: {result.value} ({result.steps} steps)")
 
+fn run_command(words: [text]) or mistake
+  if length(words) == 0
+    stop(f"`run` takes a program and its words.\n\n{usage()}", 2)
+  let data = try read_input(words[0])
+  let format = detect_format(data)
+  if format == Format.unknown
+    unknown_format(data)
+  if format == Format.elf64_x64
+    exit(try run_elf(data, words))
+  if format != Format.apk
+    fail f"`run` can't run {format_name(format)} files yet, only ELF64 x86_64 and APK"
+  if length(words) > 1
+    stop(f"an app takes no words.\n\n{usage()}", 2)
+  exit(try run_apk(data))
+
 fn platforms() -> text
   let out = f"NoirBox {noirbox_version}: a compatibility runtime and toolkit, not a VM or a container."
   out += "\n\nLayers"
   out += "\n  1. Host Shell             the `noirbox` command on your own system"
-  out += "\n  2. Execution Engines      Dalvik interpreter (int methods); native code and translation are planned"
-  out += "\n  3. Virtual OS Core        planned; today only the Linux system call names"
+  out += "\n  2. Execution Engines      Dalvik interpreter (int methods), native x86-64 on Windows; translation is planned"
+  out += "\n  3. Virtual OS Core        the system calls and Bionic functions of small Noira programs"
   out += "\n  4. Platform Personalities Android, Linux, Windows, macOS / iOS"
   out += "\n\nPersonalities"
-  out += "\n  Android      APK and DEX audit, Bionic API levels, int methods run; no apps run yet"
-  out += "\n  Linux        ELF64 audit and system call names; no programs run yet"
+  out += "\n  Android      APK and DEX audit, Bionic API levels, int methods run; x86_64 apps without a window run on Windows"
+  out += "\n  Linux        ELF64 audit; x86_64 programs built with Noira run on Windows"
   out += "\n  Windows      PE audit; no programs run yet"
   out += "\n  macOS / iOS  Mach-O audit; no programs run yet"
   return out

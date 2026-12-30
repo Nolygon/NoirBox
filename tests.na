@@ -7,6 +7,7 @@ use zip
 use elf
 use pe
 use macho
+use run_elf
 
 fn le(out: [int], n: int, count: int)
   let rest = n
@@ -509,3 +510,173 @@ fn test_pe_and_macho()
     let m = try parse_macho(data)
     expect(length(m.slices) == 1 and m.slices[0].arch == "arm64" and m.slices[0].min_os == "14.0.0")
     expect(m.slices[0].dylibs == ["/usr/lib/libSystem.B.dylib"])
+
+# A program with one part, which begins with this code.
+fn tiny_elf(code: [int]) -> bytes
+  let out: [int] = []
+  le(out, 1179403647, 4)
+  le(out, 65794, 3)
+  le(out, 0, 9)
+  le(out, 3, 2)
+  le(out, 62, 2)
+  le(out, 1, 4)
+  for n in [120, 64, 0]
+    le(out, n, 8)
+  le(out, 0, 4)
+  for n in [64, 56, 1, 64, 0, 0]
+    le(out, n, 2)
+  le(out, 1, 4)
+  le(out, 7, 4)
+  for n in [0, 0, 0, 120 + length(code), 120 + length(code), 4096]
+    le(out, n, 8)
+  push_all(out, code)
+  return packed(out)
+
+fn hex_code(hex: text) -> [int]
+  let out: [int] = []
+  emit(out, hex)
+  return out
+
+fn test_run_tiny_elf()
+  if platform() != "windows"
+    return
+  # write(1, what, 42), and then exit_group with what came back.
+  let code = hex_code("bf 01 00 00 00 48 8d 35 15 00 00 00 ba 2a 00 00 00 b8 01 00 00 00 0f 05 89 c7 b8 e7 00 00 00 0f 05")
+  for i in 0..41
+    push(code, 46)
+  push(code, 10)
+  expect((try run_elf(tiny_elf(code), ["tiny"])) == 42)
+  # mov edi, [rsp]; exit(edi), which is how many words there are. A second run in the same process works too.
+  expect((try run_elf(tiny_elf(hex_code("8b 3c 24 b8 3c 00 00 00 0f 05")), ["tiny", "a", "b"])) == 3)
+  expect((try run_elf(tiny_elf(hex_code("31 ff b8 e7 00 00 00 0f 05")), ["tiny"])) == 0)
+
+fn test_run_crash()
+  if platform() != "windows"
+    return
+  # xor eax, eax; mov rax, [rax]
+  expect((try run_elf(tiny_elf(hex_code("31 c0 48 8b 00")), ["tiny"])) == 139)
+  # A `ud2` of its own is no system call.
+  expect((try run_elf(tiny_elf(hex_code("90 90 90 90 90 0f 0b")), ["tiny"])) == 139)
+
+fn test_run_refuses()
+  if platform() != "windows"
+    return
+  let arm = tiny_elf([195])
+  put_byte(arm, 18, 183)
+  let code = run_elf(arm, ["tiny"]) else problem
+    expect(contains(problem.message, "arm64"))
+    return
+  expect(code == -1)
+
+fn test_patch_calls()
+  # The four ways to set up a call, and then a jump, a number and a call to a function that only look like one.
+  let real = ["b8 27 00 00 00 0f 05", "31 c0 0f 05", "66 48 0f 7e c8 0f 05", "45 31 c9 0f 05"]
+  for hex in real
+    let image = packed(hex_code(hex))
+    expect(patch_calls(image, 0, length(image)) == 1)
+    expect(get_byte(image, length(image) - 1) == 11)
+  for hex in ["0f 8f 0f 05 00 00", "49 b8 25 00 00 0f 05 00 49 01", "e8 5a 0f 05 00"]
+    let image = packed(hex_code(hex))
+    expect(patch_calls(image, 0, length(image)) == 0)
+
+fn test_relocations()
+  let out: [int] = []
+  let start = tiny_elf([])
+  for i in 0..120
+    push(out, get_byte(start, i))
+  out[56] = 2
+  # The one part has the whole file, and the second one is the list for the loader.
+  out[96] = 64
+  out[97] = 2
+  out[104] = 64
+  out[105] = 2
+  le(out, 2, 4)
+  le(out, 6, 4)
+  for n in [176, 176, 176, 160, 160, 8]
+    le(out, n, 8)
+  for n in [5, 528, 6, 432, 7, 336, 8, 72, 10, 16, 11, 24, 23, 408, 2, 24, 20, 7, 0, 0]
+    le(out, n, 8)
+  # RELATIVE, a weak function that nobody has, an own function plus 4, and `malloc`.
+  let rows = [544, 8, 0, 100, 552, 6, 2, 0, 560, 1, 3, 4, 568, 7, 1, 0]
+  for i in 0..4
+    le(out, rows[i * 4], 8)
+    le(out, rows[i * 4 + 1], 4)
+    le(out, rows[i * 4 + 2], 4)
+    le(out, rows[i * 4 + 3], 8)
+  le(out, 0, 24)
+  let names = [1, 18, 0, 0, 8, 34, 0, 0, 12, 18, 1, 120]
+  for i in 0..3
+    le(out, names[i * 4], 4)
+    le(out, names[i * 4 + 1], 2)
+    le(out, names[i * 4 + 2], 2)
+    le(out, names[i * 4 + 3], 8)
+    le(out, 0, 8)
+  for word in ["", "malloc", "odd", "own"]
+    for i in 0..length(word)
+      push(out, word[i])
+    push(out, 0)
+  le(out, 0, 32)
+  let data = packed(out)
+  let info = try parse_elf64(data)
+  let span = try span_of(info)
+  let image = try build_image(data, info, span, 65536, {"malloc": 7777, "odd": 8888})
+  expect(length(image) == 4096)
+  expect(u64_le(image, 544) == 65636)
+  expect(u64_le(image, 552) == 0)
+  expect(u64_le(image, 560) == 65536 + 124)
+  expect(u64_le(image, 568) == 7777)
+  expect((try export_at(data, info, "own")) == 120)
+  # A place outside of the program.
+  put_byte(data, 338, 255)
+  let bad_image = build_image(data, info, span, 65536, {"malloc": 7777}) else problem
+    expect(contains(problem.message, "outside"))
+    return
+  expect(length(bad_image) == 0)
+
+fn test_first_stack()
+  let b = first_stack(["ab", "c"], 1048576)
+  let start = 1048576 - length(b)
+  expect(start % 16 == 0)
+  expect(u64_le(b, 0) == 2)
+  expect(read_cstr(b, u64_le(b, 8) - start, 9) == "ab")
+  expect(read_cstr(b, u64_le(b, 16) - start, 9) == "c")
+  expect(u64_le(b, 24) == 0 and u64_le(b, 32) == 0)
+
+fn test_linux_calls()
+  if platform() != "windows"
+    return
+  let state = take_pages(0, 4096, 12288, 4)
+  let heap = new_heap(0, 0, 0)
+  store_at(state + its_heap, heap)
+  expect(linux_call(state, 39, 0, 0, 0, 0) > 0)
+  let at = linux_call(state, 9, 0, 8192, 3, 34)
+  expect(at > 0)
+  store_at(at, 5)
+  store_at(at + 4096, 6)
+  # MADV_DONTNEED makes it 0 again, and only the part that it is about.
+  expect(linux_call(state, 28, at, 4096, 4, 0) == 0)
+  expect(load_at(at) == 0)
+  expect(load_at(at + 4096) == 6)
+  # The time in both ways: after 2020, and never back.
+  expect(linux_call(state, 228, 0, at, 0, 0) == 0)
+  expect(load_at(at) > 1577836800)
+  expect(linux_call(state, 228, 1, at, 0, 0) == 0)
+  let before = load_at(at) * 1000000000 + load_at(at + 8)
+  linux_call(state, 228, 1, at, 0, 0)
+  expect(load_at(at) * 1000000000 + load_at(at + 8) >= before)
+  expect(linux_call(state, 1, 77, at, 1, 0) == -9)
+  expect(linux_call(state, 41, 2, 1, 0, 0) == -97)
+  expect(linux_call(state, 11, at, 8192, 0, 0) == 0)
+  expect(load_at(state + its_maps) == 0)
+  expect(linux_call(state, 9999, 0, 0, 0, 0) == -38)
+  expect(load_at(state + its_done) == 0)
+  linux_call(state, 231, 298, 0, 0, 0)
+  expect(load_at(state + its_done) == 1)
+  expect(load_at(state + its_code) == 42)
+
+fn test_log_message()
+  let out = filled(11, 0)
+  for c in [6, 78, 0, 104, 105, 0]
+    push(out, c)
+  # How bad it is comes at 11, and the name from 12 on.
+  expect(log_message(packed(out)) == "hi")

@@ -2,24 +2,27 @@
 
 A multi-platform compatibility runtime and toolkit written in Noira, in the spirit of Wine and Tinydroid. It is **not** a virtual machine or a container: it reads programs for other platforms and, over time, runs them on the host by providing what they expect from their system.
 
-Version 0.0.1 audits binaries and apps, and runs the int-only methods of Android DEX files. It does not run native programs or whole apps yet.
+Version 0.0.2 runs x86-64 programs for Linux and apps for Android on Windows, when Noira built them and they need no window: their machine code runs as it is, inside the `noirbox` process. It also audits binaries and apps, and runs the int-only methods of Android DEX files.
+
+**This is no sandbox.** A program that you run can do whatever you can on your system, so only run what you trust.
 
 ## Architecture
 
-| Layer | What it does | In 0.0.1 |
+| Layer | What it does | In 0.0.2 |
 |---|---|---|
 | Host Shell | the `noirbox` command on your system | yes |
-| Execution Engines | run guest code | Dalvik interpreter for int methods |
-| Virtual OS Core | system calls, files, memory, processes | Linux system call names only |
-| Platform Personalities | Android, Linux, Windows, macOS / iOS | compatibility audits |
+| Execution Engines | run guest code | native x86-64 on Windows, Dalvik interpreter for int methods |
+| Virtual OS Core | system calls, files, memory, processes | the system calls and Bionic functions that small Noira programs need |
+| Platform Personalities | Android, Linux, Windows, macOS / iOS | compatibility audits, `x86_64` Linux ELF and Android `libmain.so` |
 
 ## Roadmap
 
-1. v0.0.1: binary and APK auditor, DEX virtual machine
-2. Native runner for Linux and Android ELF programs
-3. ARM64 ↔ x86-64 translator
-4. Android: AOSP framework and GLES
-5. Windows PE and Apple Mach-O programs
+1. Done in v0.0.1: binary and APK auditor, DEX virtual machine
+2. Done in v0.0.2: native runner for x86-64 Linux and Android ELF programs on Windows
+3. Next: `libandroid.so`, Bionic sockets on WinSock2, and a phone window made with Noice, to run `NorizonBrowser.apk`
+4. ARM64 ↔ x86-64 translator
+5. Android: AOSP framework and GLES
+6. Windows PE and Apple Mach-O programs
 
 ## Quickstart
 
@@ -28,6 +31,7 @@ noira test tests.na
 New-Item -ItemType Directory -Force build | Out-Null
 noira build main.na --out build/noirbox.exe
 .\build\noirbox.exe audit app.apk
+.\build\noirbox.exe run hello.apk
 ```
 
 ## Commands
@@ -38,13 +42,22 @@ noira build main.na --out build/noirbox.exe
 | `noirbox audit [--api N] FILE` | checks whether an APK, ELF, PE or Mach-O file can run on its platform; `--api` sets the Android version for APKs (default: the app's `minSdkVersion`) |
 | `noirbox dex FILE.dex\|APP.apk` | lists the classes and methods (of `classes.dex` in an APK) |
 | `noirbox dex FILE --exec Class.method [INT...]` | runs a static method with int arguments |
+| `noirbox run PROGRAM.elf [WORD...]` | runs an x86-64 program for Linux on Windows, with these words |
+| `noirbox run APP.apk` | runs the `lib/x86_64/libmain.so` of an app on Windows, and prints its log |
 | `noirbox platforms` | shows the layers and the state of each platform |
 | `noirbox --version`, `-v` | shows the version |
 | `noirbox --help`, `-h` | shows the usage |
 
-Exit codes: `0` for success, `1` when `audit` finds an error or a file can't be read, `2` for a wrong command.
+Exit codes: `0` for success, `1` when `audit` finds an error or a file can't be read, `2` for a wrong command. `run` exits with the code of the program: `127` when it called a function that isn't there yet, and `139` when it crashed.
 
 An ELF file on its own is audited as a program for Linux, so an Android library reports that it needs Bionic. Audit the APK to check it for Android.
+
+## What `run` can't do yet
+
+- Programs from other compilers than Noira, and static programs with a C library. They ask Linux in ways that `run` doesn't look for.
+- Threads: `pthread_create` runs the new thread to its end before it gives back.
+- Files beyond opening, reading and writing them, starting programs, and any socket except the log of Android. A system call that isn't there gives `ENOSYS` and is named on stderr.
+- The environment of a program is empty.
 
 ## License
 

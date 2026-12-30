@@ -1,0 +1,793 @@
+# Runs x86-64 programs for Linux and Android on Windows, inside this process. The processor runs their code as it is. What they ask Linux
+# or Bionic for is answered here with what Windows has. This is no sandbox: a program can do whatever its user can.
+#
+# A system call of Linux would reach Windows with a wrong number, so each one becomes `ud2`, and `on_trap` gets the fault. A function of a
+# library becomes a small piece of machine code that calls `on_import`. Both run on the stack of this program and never call the guest, so
+# the guest can be left at any time by going back to the stack that `enter` noted.
+use bytes_io
+use elf
+use linux
+use zip
+
+library "kernel32.dll"
+  fn copy_from(to: bytes, from: int, size: int) = "RtlMoveMemory"
+  fn copy_to(to: int, from: bytes, size: int) = "RtlMoveMemory"
+  fn move_memory(to: int, from: int, size: int) = "RtlMoveMemory"
+  fn fill_memory(to: int, size: int, with: int32) = "RtlFillMemory"
+  fn take_pages(at: int, size: int, how: int32, may: int32) -> int = "VirtualAlloc"
+  fn free_pages(at: int, size: int, how: int32) -> int32 = "VirtualFree"
+  fn protect_pages(at: int, size: int, may: int32, before: bytes) -> int32 = "VirtualProtect"
+  fn add_handler(first: int32, what: int) -> int = "AddVectoredExceptionHandler"
+  fn remove_handler(which: int) -> int32 = "RemoveVectoredExceptionHandler"
+  fn new_heap(how: int32, size: int, most: int) -> int = "HeapCreate"
+  fn end_heap(heap: int) -> int32 = "HeapDestroy"
+  fn heap_take(heap: int, how: int32, size: int) -> int = "HeapAlloc"
+  fn heap_resize(heap: int, how: int32, at: int, size: int) -> int = "HeapReAlloc"
+  fn heap_free(heap: int, how: int32, at: int) -> int32 = "HeapFree"
+  fn own_number() -> int32 = "GetCurrentProcessId"
+  fn system_time(out: bytes) = "GetSystemTimePreciseAsFileTime"
+  fn counter(out: bytes) -> int32 = "QueryPerformanceCounter"
+  fn counter_speed(out: bytes) -> int32 = "QueryPerformanceFrequency"
+  fn to_wide(kind: int32, how: int32, from: text, size: int32, to: bytes, room: int32) -> int32 = "MultiByteToWideChar"
+  fn folder_now(room: int32, out: bytes) -> int32 = "GetCurrentDirectoryW"
+  fn go_to_folder(path: bytes) -> int32 = "SetCurrentDirectoryW"
+  fn remove_folder(path: bytes) -> int32 = "RemoveDirectoryW"
+
+library "msvcrt.dll"
+  # It calls `order(key, item)` once for one item, which is how `enter` gets called.
+  fn call_once(key: int, items: int, count: int, size: int, order: int) -> int = "bsearch"
+  # With "" as the second text, this is the text at an address.
+  fn text_from(at: int, nothing: text) -> text = "strstr"
+  fn text_size(at: int) -> int = "strlen"
+  fn set_mode(file: int32, mode: int32) -> int32 = "_setmode"
+  fn c_open(path: bytes, how: int32, rights: int32) -> int32 = "_wopen"
+  fn c_read(file: int32, into: int, size: int32) -> int32 = "_read"
+  fn c_write(file: int32, from: int, size: int32) -> int32 = "_write"
+  fn c_close(file: int32) -> int32 = "_close"
+  fn c_pipe(files: int, size: int32, mode: int32) -> int32 = "_pipe"
+  fn c_about(file: int32, out: bytes) -> int32 = "_fstat64"
+  fn c_mistake() -> int = "_errno"
+
+library "bcrypt.dll"
+  fn random_bytes(kind: int, out: int, size: int32, how: int32) -> int32 = "BCryptGenRandom"
+
+# A page of facts that the machine code and the functions below share, because a function that Windows calls gets nothing but numbers.
+const its_stack = 0  # where `enter` left the stack of this program
+const its_done = 8  # 1 once the guest has ended
+const its_code = 16
+const its_base = 24  # where the guest is in memory, and its size
+const its_size = 32
+const its_start = 40  # what `pthread_create` wants to run, and with what
+const its_given = 48
+const its_trap_stack = 56
+const its_leave = 64
+const its_maps = 72  # the first of a list: next, address, size
+const its_heap = 80
+const its_errno = 88
+const its_guest_stack = 96
+const its_first_value = 104
+const its_entry = 112
+const its_stubs = 256
+const its_imports = 1024
+const import_size = 16
+
+# The one socket there is: the log of Android. No file of Windows' C library gets such a high number.
+const log_socket = 1048576
+const log_path = "/dev/socket/logdw"
+
+const known_imports = "malloc calloc realloc free memcpy memmove memset strlen arc4random_buf __errno __errno_location write read close clock_gettime exit _exit pthread_attr_init pthread_attr_setstacksize pthread_create __android_log_write socket connect send sendto __system_property_get"
+
+fn put_whole(to: bytes, at: int, value: int)
+  put_int32(to, at, low_half(value))
+  put_int32(to, at + 4, low_half(shift_right(value, 32)))
+
+# The lowest 32 bits with their sign. Programs in C leave anything in the others.
+fn low_half(value: int) -> int
+  return bit_xor(bit_and(value, 4294967295), 2147483648) - 2147483648
+
+fn load_at(at: int) -> int
+  let b = bytes(8)
+  copy_from(b, at, 8)
+  return u64_le(b, 0)
+
+fn store_at(at: int, value: int)
+  let b = bytes(8)
+  put_whole(b, 0, value)
+  copy_to(at, b, 8)
+
+fn wide(path: text) -> bytes
+  let out = bytes(length(path) * 2 + 2)
+  to_wide(65001, 0, path, length(path), out, length(path))
+  return out
+
+# The guest ends as soon as the handler that is running gives back.
+fn finish(state: int, code: int)
+  store_at(state + its_code, bit_and(code, 255))
+  store_at(state + its_done, 1)
+
+# Straight to the output, because the guest writes there too.
+fn say(file: int, what: text)
+  let line = bytes(length(what) + 1)
+  for i in 0..length(what)
+    put_byte(line, i, what[i])
+  put_byte(line, length(what), 10)
+  let at = take_pages(0, length(line), 12288, 4)
+  if at != 0
+    copy_to(at, line, length(line))
+    c_write(file, at, length(line))
+    free_pages(at, 0, 32768)
+
+# System calls
+
+# What Linux gives back for the last mistake of the C library. The numbers up to 34 are the same.
+fn failed() -> int
+  let b = bytes(4)
+  copy_from(b, c_mistake(), 4)
+  return -get_int32(b, 0)
+
+fn page_rights(prot: int) -> int
+  if bit_and(prot, 4) != 0
+    if bit_and(prot, 2) != 0
+      return 64
+    return 32
+  if bit_and(prot, 2) != 0
+    return 4
+  if bit_and(prot, 1) != 0
+    return 2
+  return 1
+
+fn linux_map(state: int, size: int, prot: int, flags: int) -> int
+  # Only new memory, anywhere: MAP_ANONYMOUS without MAP_FIXED.
+  if size <= 0 or bit_and(flags, 16) != 0
+    return -22
+  if bit_and(flags, 32) == 0
+    return -19
+  let at = take_pages(0, size, 12288, page_rights(prot))
+  if at == 0
+    return -12
+  let note = heap_take(load_at(state + its_heap), 0, 24)
+  if note == 0
+    free_pages(at, 0, 32768)
+    return -12
+  store_at(note, load_at(state + its_maps))
+  store_at(note + 8, at)
+  store_at(note + 16, size)
+  store_at(state + its_maps, note)
+  return at
+
+fn linux_unmap(state: int, at: int, size: int) -> int
+  let link = state + its_maps
+  while load_at(link) != 0
+    let note = load_at(link)
+    if load_at(note + 8) == at and load_at(note + 16) == size
+      free_pages(at, 0, 32768)
+      store_at(link, load_at(note))
+      heap_free(load_at(state + its_heap), 0, note)
+      return 0
+    link = note
+  # Windows can't give back the addresses of a part, only its memory.
+  if size <= 0 or free_pages(at, size, 16384) == 0
+    return -22
+  return 0
+
+fn linux_advise(at: int, size: int, advice: int) -> int
+  # MADV_DONTNEED: the memory is all 0 afterwards. Everything else is only a hint.
+  if advice != 4 or size <= 0
+    return 0
+  if free_pages(at, size, 16384) == 0
+    fill_memory(at, size, 0)
+  else if take_pages(at, size, 4096, 4) == 0
+    return -12
+  return 0
+
+fn linux_time(which: int, out: int)
+  let b = bytes(16)
+  let seconds = 0
+  let nanoseconds = 0
+  if which == 0
+    system_time(b)
+    # From 1601 in steps of 100 nanoseconds.
+    let now = u64_le(b, 0) - 116444736000000000
+    seconds = now // 10000000
+    nanoseconds = now % 10000000 * 100
+  else
+    counter_speed(b)
+    let speed = u64_le(b, 0)
+    counter(b)
+    let now = u64_le(b, 0)
+    seconds = now // speed
+    nanoseconds = now % speed * 1000000000 // speed
+  put_whole(b, 0, seconds)
+  put_whole(b, 8, nanoseconds)
+  copy_to(out, b, 16)
+
+fn linux_open(folder: int, path: text, how: int, rights: int) -> int
+  # AT_FDCWD is the only folder that a path can start from.
+  if folder != -100 and not starts_with(path, "/")
+    return -9
+  # As they are, without changing line ends, and other programs don't get them.
+  let flags = bit_or(bit_and(how, 3), 32768 + 128)
+  for bit, own in {64: 256, 128: 1024, 512: 512, 1024: 8}
+    if bit_and(how, bit) != 0
+      flags = bit_or(flags, own)
+  let may = 256
+  if bit_and(rights, 128) != 0
+    may = 384
+  let name = path
+  if path == "/dev/null"
+    name = "NUL"
+  let file = c_open(wide(name), flags, may)
+  if file < 0
+    return failed()
+  return file
+
+fn linux_about(file: int, out: int) -> int
+  let from = bytes(56)
+  if c_about(file, from) != 0
+    return failed()
+  let to = bytes(144)
+  put_int32(to, 16, 1)
+  put_int32(to, 24, u16_le(from, 6))
+  put_whole(to, 48, u64_le(from, 24))
+  put_int32(to, 56, 4096)
+  put_whole(to, 72, u64_le(from, 32))
+  put_whole(to, 88, u64_le(from, 40))
+  put_whole(to, 104, u64_le(from, 48))
+  copy_to(out, to, 144)
+  return 0
+
+# What an app sends to the log: 11 bytes with the log, the thread and the time, how bad it is, then who says it and what, each with a 0.
+fn log_message(message: bytes) -> text
+  let at = 12
+  while at < length(message) and get_byte(message, at) != 0
+    at += 1
+  return read_cstr(message, at + 1, length(message))
+
+fn linux_write(file: int, from: int, size: int) -> int
+  if size < 0
+    return -22
+  if file == log_socket
+    let b = bytes(min(size, 65536))
+    copy_from(b, from, length(b))
+    say(1, log_message(b))
+    return size
+  let done = c_write(file, from, min(size, 1073741824))
+  if done < 0
+    return failed()
+  return done
+
+# Gives back what Linux would: a mistake is a number from -4095 to -1.
+fn linux_call(state: int, number: int, a: int, b: int, c: int, d: int) -> int
+  let file = low_half(a)
+  if number == 0
+    let got = c_read(file, b, clamp(c, 0, 1073741824))
+    if got < 0
+      return failed()
+    return got
+  if number == 1 or number == 44
+    return linux_write(file, b, c)
+  if number == 3
+    if file != log_socket and c_close(file) != 0
+      return failed()
+    return 0
+  if number == 5
+    return linux_about(file, b)
+  if number == 9
+    return linux_map(state, b, c, d)
+  if number == 10
+    if protect_pages(a, b, page_rights(c), bytes(4)) == 0
+      return -12
+    return 0
+  if number == 11
+    return linux_unmap(state, a, b)
+  if number == 12
+    # No memory this way. The C libraries and Noira use mmap then.
+    return 0
+  if number == 28
+    return linux_advise(a, b, low_half(c))
+  if number == 39 or number == 186
+    # The first thread of a program has the number of the program.
+    return own_number()
+  if number == 41
+    if low_half(a) != 1
+      return -97
+    return log_socket
+  if number == 42
+    if file == log_socket and text_from(b + 2, "") == log_path
+      return 0
+    return -111
+  if number == 60 or number == 231
+    finish(state, a)
+    return 0
+  if number == 80
+    if go_to_folder(wide(text_from(a, ""))) == 0
+      return -2
+    return 0
+  if number == 97
+    # No limit, for now and for good.
+    store_at(b, -1)
+    store_at(b + 8, -1)
+    return 0
+  if number == 228
+    linux_time(low_half(a), b)
+    return 0
+  if number == 257
+    return linux_open(file, text_from(b, ""), c, d)
+  if number == 293
+    if c_pipe(a, 65536, 32768 + 128) != 0
+      return failed()
+    return 0
+  say(2, f"noirbox: system call {number} ({syscall_name("x86_64", number)}) isn't there yet")
+  return -38
+
+# Functions of libraries
+
+fn with_errno(state: int, result: int) -> int
+  if result < 0 and result > -4096
+    store_at(state + its_errno, -result)
+    return -1
+  return result
+
+fn bionic_call(state: int, name: text, v: bytes) -> int
+  let a = u64_le(v, 0)
+  let b = u64_le(v, 8)
+  let c = u64_le(v, 16)
+  let d = u64_le(v, 24)
+  let heap = load_at(state + its_heap)
+  if name == "malloc"
+    return heap_take(heap, 0, a)
+  if name == "calloc"
+    if a < 0 or b < 0 or b > 0 and a > 9223372036854775807 // b
+      return 0
+    return heap_take(heap, 8, a * b)
+  if name == "realloc"
+    if a == 0
+      return heap_take(heap, 0, b)
+    return heap_resize(heap, 0, a, b)
+  if name == "free"
+    if a != 0
+      heap_free(heap, 0, a)
+    return 0
+  if name == "memcpy" or name == "memmove"
+    move_memory(a, b, c)
+    return a
+  if name == "memset"
+    fill_memory(a, c, bit_and(b, 255))
+    return a
+  if name == "strlen"
+    return text_size(a)
+  if name == "arc4random_buf"
+    let at = a
+    let left = b
+    while left > 0
+      let some = min(left, 1073741824)
+      # 2 is the usual source of Windows. A program must not go on with bytes that aren't random.
+      if random_bytes(0, at, some, 2) != 0
+        say(2, "noirbox: Windows gave no random bytes")
+        finish(state, 134)
+        return 0
+      at += some
+      left -= some
+    return 0
+  if name == "__errno" or name == "__errno_location"
+    return state + its_errno
+  if name == "read"
+    return with_errno(state, linux_call(state, 0, a, b, c, 0))
+  if name == "write" or name == "send" or name == "sendto"
+    return with_errno(state, linux_call(state, 1, a, b, c, 0))
+  if name == "close"
+    return with_errno(state, linux_call(state, 3, a, 0, 0, 0))
+  if name == "socket"
+    return with_errno(state, linux_call(state, 41, a, b, c, 0))
+  if name == "connect"
+    return with_errno(state, linux_call(state, 42, a, b, c, 0))
+  if name == "clock_gettime"
+    return with_errno(state, linux_call(state, 228, a, b, 0, 0))
+  if name == "exit" or name == "_exit"
+    finish(state, a)
+    return 0
+  if name == "pthread_attr_init" or name == "pthread_attr_setstacksize"
+    # The new thread gets the stack that is there already.
+    return 0
+  if name == "pthread_create"
+    # `common` runs it right after this, and `pthread_create` gives back once it has ended.
+    # shortcut: one thread, so a guest that talks to its new thread waits forever. M3 needs real ones for the events of a window.
+    store_at(a, 1)
+    store_at(state + its_start, c)
+    store_at(state + its_given, d)
+    return 0
+  if name == "__android_log_write"
+    say(1, text_from(c, ""))
+    return 1
+  if name == "__system_property_get"
+    # No property is set, which is an empty text.
+    fill_memory(b, 1, 0)
+    return 0
+  say(2, f"noirbox: the program called {name}, which isn't there yet")
+  finish(state, 127)
+  return 0
+
+# What the machine code calls. `name` is the address of the name of the function, and `values` has the first six values.
+callback fn on_import(name: int, values: int, state: int) -> int
+  let v = bytes(48)
+  copy_from(v, values, 48)
+  return bionic_call(state, text_from(name, ""), v)
+
+# Windows gives the address of two others: what happened, and the registers. -1 goes on with the registers as they are then.
+callback fn on_trap(both: int, state: int) -> int32
+  let what = bytes(4)
+  copy_from(what, load_at(both), 4)
+  # From rax to rip in what Windows calls CONTEXT.
+  let registers = load_at(both + 8) + 120
+  let r = bytes(136)
+  copy_from(r, registers, 136)
+  let rip = u64_le(r, 128)
+  let before = bytes(7)
+  if rip - load_at(state + its_base) >= 5
+    copy_from(before, rip - 5, 7)
+  if u32_le(what, 0) == 3221225501 and get_byte(before, 5) == 15 and get_byte(before, 6) == 11 and is_call_site(before, 5)
+    # The number is in rax, and the values in rdi, rsi, rdx and r10. Nothing here needs those in r8 and r9.
+    put_whole(r, 0, linux_call(state, u64_le(r, 0), u64_le(r, 56), u64_le(r, 48), u64_le(r, 16), u64_le(r, 80)))
+    put_whole(r, 128, rip + 2)
+  else
+    say(2, f"noirbox: the program crashed at {rip - load_at(state + its_base)} (Windows says {u32_le(what, 0)})")
+    finish(state, 139)
+  if load_at(state + its_done) != 0
+    put_whole(r, 128, load_at(state + its_leave))
+  copy_to(registers, r, 136)
+  return -1
+
+# Machine code
+
+fn hex_digit(c: int) -> int
+  if c >= 97
+    return c - 87
+  return c - 48
+
+fn emit(out: [int], hex: text)
+  for word in split(hex, " ")
+    push(out, hex_digit(word[0]) * 16 + hex_digit(word[1]))
+
+fn emit_int(out: [int], n: int, count: int)
+  for i in 0..count
+    push(out, bit_and(shift_right(n, i * 8), 255))
+
+# xmm6 to xmm15 belong to the caller on Windows, and to nobody on Linux. `how` is 41 to store them and 40 to load them.
+fn emit_wide_registers(out: [int], how: int)
+  for i in 0..10
+    if i >= 2
+      push(out, 68)
+    push(out, 15, how, 132 + (6 + i) % 8 * 8, 36)
+    emit_int(out, i * 16, 4)
+
+# `enter`, `leave`, `common` and `on_fault`, one after the other, with where each starts.
+record Stubs code:[int] leave=0 common=0 fault=0
+
+fn make_stubs(state: int, import_handler: int, trap_handler: int) -> Stubs
+  let s = Stubs()
+  let out: [int] = []
+  # enter: push rbx, rbp, rdi, rsi, r12, r13, r14, r15; sub rsp, 168
+  emit(out, "53 55 57 56 41 54 41 55 41 56 41 57 48 81 ec a8 00 00 00")
+  emit_wide_registers(out, 41)
+  # mov rax, state; mov [rax], rsp; mov rsp, [rax + 96]; mov rdi, [rax + 104]; xor esi, esi; xor edx, edx; jmp [rax + 112]
+  emit(out, "48 b8")
+  emit_int(out, state, 8)
+  emit(out, "48 89 20 48 8b 60 60 48 8b 78 68 31 f6 31 d2 ff 60 70")
+  s.leave = length(out)
+  # mov rax, state; mov rsp, [rax]
+  emit(out, "48 b8")
+  emit_int(out, state, 8)
+  emit(out, "48 8b 20")
+  emit_wide_registers(out, 40)
+  # add rsp, 168; pop r15, r14, r13, r12, rsi, rdi, rbp, rbx; xor eax, eax; ret
+  emit(out, "48 81 c4 a8 00 00 00 41 5f 41 5e 41 5d 41 5c 5e 5f 5d 5b 31 c0 c3")
+  s.common = length(out)
+  # push rbp; mov rbp, rsp; push r9, r8, rcx, rdx, rsi, rdi; mov rcx, r11; mov rdx, rsp; mov r8, state
+  emit(out, "55 48 89 e5 41 51 41 50 51 52 56 57 4c 89 d9 48 89 e2 49 b8")
+  emit_int(out, state, 8)
+  # mov rsp, [r8]; sub rsp, 32; mov rax, handler
+  emit(out, "49 8b 20 48 83 ec 20 48 b8")
+  emit_int(out, import_handler, 8)
+  # call rax; mov rcx, state; cmp qword [rcx + 8], 0; jne leave
+  emit(out, "ff d0 48 b9")
+  emit_int(out, state, 8)
+  emit(out, "48 83 79 08 00 0f 85")
+  emit_int(out, s.leave - length(out) - 4, 4)
+  # mov rdx, [rcx + 40]; test rdx, rdx; je out; and qword [rcx + 40], 0; mov rdi, [rcx + 48]
+  emit(out, "48 8b 51 28 48 85 d2 74 14 48 83 61 28 00 48 8b 79 30")
+  # mov rsp, rbp; and rsp, -16; call rdx; xor eax, eax; out: mov rsp, rbp; pop rbp; ret
+  emit(out, "48 89 ec 48 83 e4 f0 ff d2 31 c0 48 89 ec 5d c3")
+  s.fault = length(out)
+  # Whether it was in the guest: mov rax, [rcx]; mov rdx, [rax + 16]; mov r8, state; sub rdx, [r8 + 24]; cmp rdx, [r8 + 32]; jae pass
+  emit(out, "48 8b 01 48 8b 50 10 49 b8")
+  emit_int(out, state, 8)
+  emit(out, "49 2b 50 18 49 3b 50 20 73 29")
+  # mov [r8 + 56], rsp; mov rsp, [r8]; sub rsp, 32; mov rdx, r8; mov rax, handler
+  emit(out, "49 89 60 38 49 8b 20 48 83 ec 20 4c 89 c2 48 b8")
+  emit_int(out, trap_handler, 8)
+  # call rax; mov r8, state; mov rsp, [r8 + 56]; ret; pass: xor eax, eax; ret
+  emit(out, "ff d0 49 b8")
+  emit_int(out, state, 8)
+  emit(out, "49 8b 60 38 c3 31 c0 c3")
+  s.code = out
+  return s
+
+# The image
+
+# Whether what comes before the two bytes at `at` is one of the ways in which Noira sets up a system call: mov eax, NUMBER; xor eax, eax;
+# movq rax, xmm1; or xor r9d, r9d. A large program has `0f 05` in jumps and numbers too, and those have to stay.
+# shortcut: other compilers can do it another way, which would reach Windows as it is. They need a real disassembler.
+fn is_call_site(b: bytes, at: int) -> bool
+  if at >= 5 and get_byte(b, at - 5) == 184 and get_byte(b, at - 2) == 0 and get_byte(b, at - 1) == 0
+    return true
+  if at >= 5 and u32_le(b, at - 5) == 2114930790 and get_byte(b, at - 1) == 200
+    return true
+  if at >= 3 and get_byte(b, at - 3) == 69 and get_byte(b, at - 2) == 49 and get_byte(b, at - 1) == 201
+    return true
+  return at >= 2 and get_byte(b, at - 2) == 49 and get_byte(b, at - 1) == 192
+
+fn patch_calls(image: bytes, from: int, size: int) -> int
+  let count = 0
+  for i in from..from + size - 1
+    if get_byte(image, i) == 15 and get_byte(image, i + 1) == 5 and is_call_site(image, i)
+      # ud2
+      put_byte(image, i + 1, 11)
+      count += 1
+  return count
+
+# Where the parts of a program go: from the lowest address, down to a whole page, up to the highest one.
+record Span from=0 size=0
+
+fn span_of(info: ElfInfo) -> Span or mistake
+  let from = -1
+  let end = 0
+  for s in info.segments
+    if s.ptype != 1
+      continue
+    if s.vaddr < 0 or s.memsz < s.filesz or s.vaddr > 140737488355328 or s.memsz > 2147483648
+      fail "ELF segment has no valid place in memory"
+    if from < 0 or s.vaddr < from
+      from = s.vaddr
+    end = max(end, s.vaddr + s.memsz)
+  if from < 0
+    fail "the ELF file has nothing to load"
+  from -= from % 4096
+  let size = (end - from + 4095) // 4096 * 4096
+  if size > 2147483648
+    fail "the ELF file needs more than 2 GB for itself"
+  return Span(from=from, size=size)
+
+record Symbol name="" value=0 here=false weak=false
+
+fn symbol_at(data: bytes, info: ElfInfo, d: ElfDynamic, index: int) -> Symbol or mistake
+  if index == 0
+    return Symbol(here=true)
+  let symbols = try elf_range(info, d.symbols)
+  if index >= symbols.size // d.symbol_size
+    fail "ELF relocation needs a symbol that isn't there"
+  let at = symbols.start + index * d.symbol_size
+  let name = try elf_string(data, elf_range(info, d.strings), u32_le(data, at))
+  return Symbol(name=name, value=u64_le(data, at + 8), here=u16_le(data, at + 6) != 0, weak=get_byte(data, at + 4) // 16 == 2)
+
+fn dynamic_of(data: bytes, info: ElfInfo) -> ElfDynamic or mistake
+  for s in info.segments
+    if s.ptype == 2 and s.filesz > 0
+      return try elf_dynamic(data, s)
+  return ElfDynamic()
+
+# The address that the file says for a function of it.
+fn export_at(data: bytes, info: ElfInfo, name: text) -> int or mistake
+  let d = try dynamic_of(data, info)
+  if d.symbols != -1
+    let symbols = try elf_range(info, d.symbols)
+    let count = try elf_symbol_count(data, info, d, symbols, elf_range(info, d.strings))
+    for i in 1..count
+      let s = try symbol_at(data, info, d, i)
+      if s.here and s.name == name
+        return s.value
+  fail f"the library has no {name}"
+
+# How the program looks in memory when `span.from` is at `base`. `imports` has where the functions of libraries are.
+fn build_image(data: bytes, info: ElfInfo, span: Span, base: int, imports: {text: int}) -> bytes or mistake
+  let image = bytes(span.size)
+  for s in info.segments
+    if s.ptype == 1 and s.filesz > 0
+      put_bytes(image, s.vaddr - span.from, slice_bytes(data, s.offset, s.filesz))
+  for s in info.segments
+    if s.ptype == 1 and bit_and(s.flags, 1) != 0
+      patch_calls(image, s.vaddr - span.from, s.filesz)
+  let d = try dynamic_of(data, info)
+  try relocate(data, info, d, d.rela, d.rela_size, span, base, imports, image)
+  if d.plt_kind != 7 and d.jump_size > 0
+    fail "ELF relocations without addends aren't for x86-64"
+  try relocate(data, info, d, d.jump, d.jump_size, span, base, imports, image)
+  return image
+
+fn relocate(data: bytes, info: ElfInfo, d: ElfDynamic, table: int, size: int, span: Span, base: int, imports: {text: int}, image: bytes) or mistake
+  if size == 0
+    return
+  let from = (try elf_range(info, table)).start
+  let slide = base - span.from
+  for i in 0..size // d.rela_entry
+    let at = from + i * d.rela_entry
+    let place = u64_le(data, at)
+    let kind = u32_le(data, at + 8)
+    let more = u64_le(data, at + 16)
+    if kind == 0
+      continue
+    if place < span.from or place > span.from + span.size - 8
+      fail "ELF relocation outside of the program"
+    let value = wrapping_add(slide, more)
+    if kind == 1 or kind == 6 or kind == 7
+      let s = try symbol_at(data, info, d, u32_le(data, at + 12))
+      value = 0
+      if s.here and s.name != ""
+        value = wrapping_add(slide, s.value)
+      else if not s.here and not (s.weak and not contains(split(known_imports, " "), s.name))
+        value = get(imports, s.name, 0)
+      if kind == 1
+        value = wrapping_add(value, more)
+    else if kind != 8
+      fail f"ELF relocation of kind {kind} isn't there yet"
+    put_whole(image, place - span.from, value)
+
+# Running
+
+# What Linux puts on the stack of a new program, for a stack that ends at `top`: the number of words, their addresses, a 0, no environment,
+# and no facts about the system. The first byte belongs to the address `top - length(...)`, which divides by 16.
+fn first_stack(argv: [text], top: int) -> bytes
+  let size = (length(argv) + 5) * 8
+  let words_at = size
+  for word in argv
+    size += length(word) + 1
+  size = (size + 15) // 16 * 16
+  let out = bytes(size)
+  put_whole(out, 0, length(argv))
+  for i, word in argv
+    put_whole(out, 8 + i * 8, top - size + words_at)
+    for j in 0..length(word)
+      put_byte(out, words_at + j, word[j])
+    words_at += length(word) + 1
+  return out
+
+# An `ANativeActivity` with room for its 16 callbacks behind it, and a folder for its files.
+fn new_activity(heap: int, folder: text) -> int
+  let out = heap_take(heap, 8, 256 + length(folder) + 1)
+  if out == 0
+    return 0
+  let path = bytes(length(folder) + 1)
+  for i in 0..length(folder)
+    put_byte(path, i, folder[i])
+  copy_to(out + 256, path, length(path))
+  store_at(out, out + 80)
+  store_at(out + 32, out + 256)
+  store_at(out + 40, out + 256)
+  # The version of Android, which is the oldest one that Noira's apps run on.
+  store_at(out + 48, 26)
+  return out
+
+# With a `folder`, this is a library with an app, which gets that folder. Without one, it is a program.
+fn run_guest(data: bytes, argv: [text], folder: text) -> int or mistake
+  if platform() != "windows"
+    fail "`run` only works on Windows so far"
+  let info = try parse_elf64(data)
+  if info.machine != 62
+    fail f"`run` needs a program for x86_64, and this one is for {info.arch}"
+  let span = try span_of(info)
+  let entry = info.entry
+  let stack_size = 8388608
+  if folder != ""
+    entry = try export_at(data, info, "ANativeActivity_onCreate")
+    # As much as Noira's apps ask for, for 10,000 calls inside each other.
+    stack_size = 1073741824
+  if entry < span.from or entry >= span.from + span.size
+    fail "the ELF file starts outside of itself"
+  let wanted = 0
+  if not info.is_pie
+    wanted = span.from
+  let state_size = its_imports + length(info.imports) * import_size
+  let base = take_pages(wanted, span.size, 12288, 64)
+  let stack = take_pages(0, stack_size, 12288, 4)
+  let state = take_pages(0, state_size, 12288, 64)
+  let heap = new_heap(0, 0, 0)
+  if base == 0 or stack == 0 or state == 0 or heap == 0
+    give_back(heap, [base, stack, state])
+    fail "Windows has no room for the program"
+  let code = run_in(data, info, span, argv, folder, entry - span.from, base, stack + stack_size, state, heap) else wrong
+    give_back(heap, [base, stack, state])
+    fail wrong
+  give_back(heap, [base, stack, state])
+  return code
+
+fn give_back(heap: int, places: [int])
+  if heap != 0
+    end_heap(heap)
+  for at in places
+    if at != 0
+      free_pages(at, 0, 32768)
+
+fn run_in(data: bytes, info: ElfInfo, span: Span, argv: [text], folder: text, entry: int, base: int, top: int, state: int, heap: int) -> int or mistake
+  let stubs = make_stubs(state, address_of(on_import), address_of(on_trap))
+  let machine = bytes(its_imports + length(info.imports) * import_size)
+  for i, b in stubs.code
+    put_byte(machine, its_stubs + i, b)
+  let imports: {text: int} = {}
+  for i, name in info.imports
+    # mov r11, the address of its name; jmp common
+    let own: [int] = []
+    let name_at = heap_take(heap, 8, length(name) + 1)
+    if name_at == 0
+      fail "Windows has no room for the program"
+    let letters = bytes(length(name) + 1)
+    for j in 0..length(name)
+      put_byte(letters, j, name[j])
+    copy_to(name_at, letters, length(letters))
+    let at = its_imports + i * import_size
+    emit(own, "49 bb")
+    emit_int(own, name_at, 8)
+    emit(own, "e9")
+    emit_int(own, its_stubs + stubs.common - at - 15, 4)
+    for j, b in own
+      put_byte(machine, at + j, b)
+    imports[name] = state + at
+  let image = try build_image(data, info, span, base, imports)
+  copy_to(base, image, length(image))
+  let leave = state + its_stubs + stubs.leave
+  put_whole(machine, its_base, base)
+  put_whole(machine, its_size, span.size)
+  put_whole(machine, its_leave, leave)
+  put_whole(machine, its_heap, heap)
+  put_whole(machine, its_entry, base + entry)
+  if folder != ""
+    let activity = new_activity(heap, folder)
+    if activity == 0
+      fail "Windows has no room for the program"
+    # As after a call from `leave`, where a return goes.
+    store_at(top - 24, leave)
+    put_whole(machine, its_guest_stack, top - 24)
+    put_whole(machine, its_first_value, activity)
+  else
+    let words = first_stack(argv, top)
+    if length(words) > 1048576
+      fail "too many words for the program"
+    copy_to(top - length(words), words, length(words))
+    put_whole(machine, its_guest_stack, top - length(words))
+  copy_to(state, machine, length(machine))
+  flush()
+  for file in 0..3
+    set_mode(file, 32768)
+  let before = bytes(65536)
+  folder_now(32768, before)
+  let handler = add_handler(1, state + its_stubs + stubs.fault)
+  if handler == 0
+    fail "Windows doesn't tell this program about faults"
+  call_once(state, state, 1, 8, state + its_stubs)
+  remove_handler(handler)
+  go_to_folder(before)
+  let note = load_at(state + its_maps)
+  while note != 0
+    free_pages(load_at(note + 8), 0, 32768)
+    note = load_at(note)
+  return load_at(state + its_code)
+
+# `argv` begins with the name of the program. Gives back its exit code.
+fn run_elf(data: bytes, argv: [text]) -> int or mistake
+  return try run_guest(data, argv, "")
+
+# Runs an app of `noira-android`, whose log goes to the output. Gives back its exit code.
+fn run_apk(data: bytes) -> int or mistake
+  if platform() != "windows"
+    fail "`run` only works on Windows so far"
+  let archive = try parse_zip(data)
+  let entry = find_entry(archive, "lib/x86_64/libmain.so")
+  if not entry
+    fail "the APK has no lib/x86_64/libmain.so, and code for other processors can't run yet"
+  let program = try extract_entry(data, entry)
+  let folder = f"{environment("TEMP")}\\noirbox-{own_number()}"
+  try create_folder(folder)
+  let code = run_guest(program, [], folder) else wrong
+    # Only goes away when it is empty, so files that the app saved stay.
+    remove_folder(wide(folder))
+    fail wrong
+  remove_folder(wide(folder))
+  return code
