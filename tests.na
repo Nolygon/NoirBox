@@ -903,6 +903,20 @@ fn test_phone_activity_pipe()
   close_phone_pipes(state)
   free_pages(state, 0, 32768)
 
+fn test_closed_phone_window()
+  if platform() != "windows"
+    return
+  let state = take_pages(0, 4096, 12288, 4)
+  expect(pump_phone(state))
+  let window = open_phone(0, 1, 1)
+  expect(window != 0)
+  store_at(state + its_window, window)
+  expect(drop_window(window) != 0)
+  expect(not pump_phone(state))
+  expect(load_at(state + its_window) == 0)
+  expect(load_at(state + its_done) == 1 and load_at(state + its_code) == 0)
+  free_pages(state, 0, 32768)
+
 fn test_phone_buffer()
   if platform() != "windows"
     return

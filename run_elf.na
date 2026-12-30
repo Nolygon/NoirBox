@@ -11,6 +11,9 @@ use linux
 use zip
 
 library "kernel32.dll"
+  fn current_module(name: int) -> int = "GetModuleHandleW"
+  fn loaded_module(name: bytes) -> int = "GetModuleHandleW"
+  fn procedure(module: int, name: text) -> int = "GetProcAddress"
   fn copy_from(to: bytes, from: int, size: int) = "RtlMoveMemory"
   fn copy_to(to: int, from: bytes, size: int) = "RtlMoveMemory"
   fn move_memory(to: int, from: int, size: int) = "RtlMoveMemory"
@@ -39,6 +42,7 @@ library "kernel32.dll"
   fn remove_folder(path: bytes) -> int32 = "RemoveDirectoryW"
 
 library "msvcrt.dll"
+  fn buffer_address(to: bytes, source: bytes, size: int) -> int = "memmove"
   # It calls `order(key, item)` once for one item, which is how `enter` gets called.
   fn call_once(key: int, items: int, count: int, size: int, order: int) -> int = "bsearch"
   # With "" as the second text, this is the text at an address.
@@ -532,6 +536,8 @@ const phone_width = 412
 const phone_height = 860
 
 library "user32.dll"
+  fn register_phone(info: bytes) -> int32 = "RegisterClassExW"
+  fn system_cursor(module: int, name: int) -> int = "LoadCursorW"
   fn make_window(extra: int32, kind: bytes, title: bytes, style: int, x: int32, y: int32, w: int32, h: int32, owner: int, menu: int, app: int, data: int) -> int = "CreateWindowExW"
   fn size_window(rect: bytes, style: int32, menu: int32) -> int32 = "AdjustWindowRect"
   fn get_message(msg: bytes, window: int, first: int32, last: int32, remove: int32) -> int32 = "PeekMessageW"
@@ -622,6 +628,20 @@ fn paint_phone(state: int) -> int
     return -1
   return 0
 
+# A STATIC control treats the title bar as client input. Give Windows its
+# normal top-level hit testing so X closes the window instead of sending a tap.
+fn open_phone(style: int, width: int, height: int) -> int
+  let app = current_module(0)
+  let name = wide("NoirBoxPhone")
+  let info = bytes(80)
+  put_int32(info, 0, 80)
+  put_whole(info, 8, procedure(loaded_module(wide("user32.dll")), "DefWindowProcW"))
+  put_whole(info, 24, app)
+  put_whole(info, 40, system_cursor(0, 32512))
+  put_whole(info, 64, buffer_address(name, name, 0))
+  register_phone(info)
+  return make_window(0, name, wide("NoirBox"), style, 40, 30, width, height, 0, 0, app, 0)
+
 fn post_phone(state: int) -> int
   if load_at(state + its_lock) == 0
     return -22
@@ -636,12 +656,12 @@ fn post_phone(state: int) -> int
       finish(state, 0)
       return 0
     # A fixed client area and the system's built-in window procedure.
-    let style = 281542912  # SS_NOTIFY | WS_VISIBLE | WS_CAPTION | WS_SYSMENU
+    let style = 281542656  # WS_VISIBLE | WS_CAPTION | WS_SYSMENU
     let rect = bytes(16)
     put_int32(rect, 8, phone_width)
     put_int32(rect, 12, phone_height)
     size_window(rect, style, 0)
-    let window = make_window(0, wide("STATIC"), wide("NoirBox"), style, 40, 30, get_int32(rect, 8) - get_int32(rect, 0), get_int32(rect, 12) - get_int32(rect, 4), 0, 0, 0, 0)
+    let window = open_phone(style, get_int32(rect, 8) - get_int32(rect, 0), get_int32(rect, 12) - get_int32(rect, 4))
     if window == 0
       say(2, "noirbox: Windows could not open the phone window")
       finish(state, 1)
@@ -764,17 +784,23 @@ fn pump_phone(state: int) -> bool
   if window == 0
     return true
   let msg = bytes(48)
-  while get_message(msg, window, 0, 0, 1) != 0
+  # PeekMessage can deliver a sent close even when the queue is empty.
+  while true
+    let queued = get_message(msg, window, 0, 0, 1)
+    if still_open(window) == 0
+      break
+    if queued == 0
+      return true
     if phone_input(state, window, msg)
       return true
     dispatch_message(msg)
     if still_open(window) == 0
-      store_at(state + its_window, 0)
-      finish(state, 0)
-      return false
+      break
     if get_int32(msg, 8) == 15
       paint_phone(state)
-  return true
+  store_at(state + its_window, 0)
+  finish(state, 0)
+  return false
 
 
 fn phone_start(state: int) -> int
