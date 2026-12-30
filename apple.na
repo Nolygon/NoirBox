@@ -1,0 +1,61 @@
+# Whether a program for macOS or iOS can run on current devices, and which system it is for.
+use macho
+use android
+
+record AppleReport macho:MachoInfo findings:[AuditFinding]
+
+# "iOS", "macOS", or "" when the libraries don't say. The UIKit of Mac Catalyst is in a folder of its own.
+fn apple_system(s: MachoSlice) -> text
+  for path in s.dylibs
+    if contains(path, "/AppKit.framework/") or contains(path, "/iOSSupport/")
+      return "macOS"
+  for path in s.dylibs
+    if contains(path, "/UIKit.framework/")
+      return "iOS"
+  return ""
+
+fn inspect_apple_macho(data: bytes) -> AppleReport or mistake
+  let macho = try parse_macho(data)
+  let out: [AuditFinding] = []
+  let arm = false
+  for s in macho.slices
+    if s.arch == "arm64"
+      arm = true
+  for s in macho.slices
+    let system = apple_system(s)
+    if s.arch == "unknown"
+      push(out, AuditFinding(severity="error", abi=s.arch, message=f"unsupported Mach-O CPU type {s.cputype}"))
+    else if system == "iOS" and s.arch == "x86_64"
+      push(out, AuditFinding(severity="warn", abi=s.arch, message="links UIKit for x86_64, which only runs in the iOS simulator"))
+    else if not arm
+      push(out, AuditFinding(severity="warn", abi=s.arch, message="no arm64 slice, so Apple silicon needs Rosetta 2"))
+    # A program, a library or a bundle.
+    if s.filetype != 2 and s.filetype != 6 and s.filetype != 8
+      push(out, AuditFinding(severity="warn", abi=s.arch, message=f"Mach-O file type {s.filetype} can't be run or loaded"))
+    if s.min_os == ""
+      push(out, AuditFinding(severity="warn", abi=s.arch, message="doesn't say which OS version it needs"))
+    let base = false
+    for path in s.dylibs
+      if starts_with(path, "/usr/lib/libSystem.")
+        base = true
+      if starts_with(path, "/usr/local/") or starts_with(path, "/opt/")
+        push(out, AuditFinding(severity="error", abi=s.arch, message=f"links {path}, which is only there on the computer that built it"))
+    if s.filetype == 2 and not base
+      push(out, AuditFinding(severity="warn", abi=s.arch, message="doesn't link libSystem, which every program for Apple systems needs"))
+  return AppleReport(macho=macho, findings=out)
+
+fn format_apple_report(r: AppleReport) -> text
+  let out = "Apple Mach-O"
+  let macho = r.macho
+  if macho
+    out += f"\n  universal: {macho.is_fat}"
+    for s in macho.slices
+      let system = apple_system(s)
+      if system == ""
+        system = "macOS or iOS"
+      let names: [text] = []
+      for path in s.dylibs
+        let parts = split(path, "/")
+        push(names, parts[length(parts) - 1])
+      out += f"\n  {s.arch}: {system}, min OS {s.min_os}\n    links: {join(names, ", ")}"
+  return out + format_findings(r.findings)

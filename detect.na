@@ -1,0 +1,78 @@
+use bytes_io
+use zip
+
+enum Format unknown apk dex elf64_x64 elf64_arm64 elf_other pe64 pe32 macho64_x64 macho64_arm64 macho_fat zip
+
+fn detect_format(data: bytes) -> Format
+  let magic = u32_le(data, 0)
+  if magic == 67324752 or magic == 101010256 or magic == 134695760
+    let archive = zip.parse_zip(data) else
+      return Format.zip
+    for item in archive.entries
+      if item.name == "AndroidManifest.xml" or item.name == "classes.dex"
+        return Format.apk
+    return Format.zip
+  if magic == 175662436 and length(data) >= 8
+    let digit = get_byte(data, 6)
+    if get_byte(data, 4) == 48 and get_byte(data, 5) == 51 and digit >= 48 and digit <= 57 and get_byte(data, 7) == 0
+      return Format.dex
+  if magic == 1179403647
+    if length(data) >= 20 and get_byte(data, 4) == 2 and get_byte(data, 5) == 1
+      let machine = u16_le(data, 18)
+      if machine == 62
+        return Format.elf64_x64
+      if machine == 183
+        return Format.elf64_arm64
+    return Format.elf_other
+  if length(data) >= 64 and u16_le(data, 0) == 23117
+    let pe = u32_le(data, 60)
+    if pe >= 64 and pe <= length(data) - 26 and u32_le(data, pe) == 17744
+      let kind = u16_le(data, pe + 24)
+      if kind == 523
+        return Format.pe64
+      if kind == 267
+        return Format.pe32
+  if u32_be(data, 0) == 3405691582
+    return Format.macho_fat
+  if magic == 4277009103 or magic == 3489328638
+    let cpu = u32_le(data, 4)
+    if magic == 3489328638
+      cpu = u32_be(data, 4)
+    if cpu == 16777223
+      return Format.macho64_x64
+    if cpu == 16777228
+      return Format.macho64_arm64
+  return Format.unknown
+
+fn format_name(f: Format) -> text
+  if f == Format.apk
+    return "APK"
+  if f == Format.dex
+    return "DEX"
+  if f == Format.elf64_x64
+    return "ELF64 x86_64"
+  if f == Format.elf64_arm64
+    return "ELF64 arm64"
+  if f == Format.elf_other
+    return "ELF"
+  if f == Format.pe64
+    return "PE64"
+  if f == Format.pe32
+    return "PE32"
+  if f == Format.macho64_x64
+    return "Mach-O 64 x86_64"
+  if f == Format.macho64_arm64
+    return "Mach-O 64 arm64"
+  if f == Format.macho_fat
+    return "Mach-O Fat"
+  if f == Format.zip
+    return "ZIP"
+  return "Unknown"
+
+fn test_detect_dex()
+  let b = bytes(8)
+  for i, v in [100, 101, 120, 10, 48, 51, 53, 0]
+    put_byte(b, i, v)
+  expect(detect_format(b) == Format.dex)
+  put_byte(b, 7, 1)
+  expect(detect_format(b) == Format.unknown)

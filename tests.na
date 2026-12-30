@@ -1,0 +1,511 @@
+use dex
+use android
+use linux
+use bytes_io
+use detect
+use zip
+use elf
+use pe
+use macho
+
+fn le(out: [int], n: int, count: int)
+  let rest = n
+  for i in 0..count
+    push(out, bit_and(rest, 255))
+    rest = shift_right(rest, 8)
+
+fn packed(l: [int]) -> bytes
+  let b = bytes(length(l))
+  for i, n in l
+    put_byte(b, i, bit_and(n, 255))
+  return b
+
+fn go(units: [int], regs: int, args: [int]) -> VmResult
+  let m = DexMethod(class_name="LT;", name="f", regs=regs, ins=length(args), access_flags=9, insns=copy(units))
+  let d = DexFile(classes=[DexClass(name="LT;", methods=[m])])
+  return exec_dex_method(d, "T", "f", args)
+
+fn same(units: [int], regs: int, args: [int], want: int)
+  let r = go(units, regs, args)
+  if not r.ok or r.value != want
+    print(f"units {units[0]} {length(args)}: {r.ok} {r.value} {r.error}, wanted {want}")
+  expect(r.ok and r.value == want)
+
+fn bad(units: [int], regs: int, args: [int], part: text)
+  let r = go(units, regs, args)
+  expect(not r.ok and contains(r.error, part))
+
+# One class LMath; with fib, a virtual abstract method and an external call.
+fn small_dex(version: int) -> [int]
+  let words = ["I", "LMath;", "Ljava/lang/Object;", "fib", "far", "none", "V"]
+  let fib = [8210, 565, 3, 527, 216, 65282, 4209, 0, 0, 10, 472, 65026, 4209, 0, 1, 266, 4272, 15]
+  let far = [4209, 1, 0, 10, 15]
+  let strings = 112
+  let types = strings + 28
+  let protos = types + 16
+  let methods = protos + 12
+  let classes = methods + 32
+  let at = classes + 32
+  let data: [int] = []
+  let starts: [int] = []
+  for w in words
+    push(starts, at + length(data))
+    push(data, length(w))
+    for i in 0..length(w)
+      push(data, w[i])
+    push(data, 0)
+  while (at + length(data)) % 4 != 0
+    push(data, 0)
+  let list = at + length(data)
+  le(data, 1, 4)
+  le(data, 0, 2)
+  le(data, 0, 2)
+  let codes: [int] = []
+  for units in [fib, far]
+    push(codes, at + length(data))
+    le(data, 3, 2)
+    le(data, 1, 2)
+    le(data, 1, 2)
+    le(data, 0, 2)
+    le(data, 0, 4)
+    le(data, length(units), 4)
+    for u in units
+      le(data, u, 2)
+    while (at + length(data)) % 4 != 0
+      push(data, 0)
+  let inside = at + length(data)
+  # 1 static field, 1 instance field, 2 direct, 1 virtual
+  for n in [1, 1, 2, 1, 0, 9, 0, 1]
+    push(data, n)
+  push(data, 0)
+  push(data, 9)
+  push(data, 128 + codes[0] % 128)
+  push(data, codes[0] // 128)
+  push(data, 2)
+  push(data, 9)
+  push(data, 128 + codes[1] % 128)
+  push(data, codes[1] // 128)
+  push(data, 3)
+  push(data, 129)
+  push(data, 8)
+  push(data, 0)
+  let out = [100, 101, 120, 10, 48, 51, version, 0]
+  for i in 0..24
+    push(out, 0)
+  le(out, at + length(data), 4)
+  le(out, 112, 4)
+  le(out, 305419896, 4)
+  for i in 0..3
+    le(out, 0, 4)
+  for n in [7, strings, 4, types, 1, protos, 0, 0, 4, methods, 1, classes, length(data), at]
+    le(out, n, 4)
+  for s in starts
+    le(out, s, 4)
+  for n in [0, 1, 2, 6]
+    le(out, n, 4)
+  for n in [0, 0, list]
+    le(out, n, 4)
+  for k in 0..4
+    # fib, an external one, far, none
+    le(out, [1, 2, 1, 1][k], 2)
+    le(out, 0, 2)
+    le(out, [3, 4, 4, 5][k], 4)
+  for n in [1, 1, 2, 0, -1, 0, inside, 0]
+    le(out, n, 4)
+  push_all(out, data)
+  return out
+
+fn test_dex_file()
+  let d = try parse_dex(packed(small_dex(53)))
+  expect(d.version == "035" and length(d.classes) == 1)
+  let c = d.classes[0]
+  expect(c.name == "LMath;" and c.super_name == "Ljava/lang/Object;" and length(c.methods) == 3)
+  expect(c.methods[0].name == "fib" and c.methods[0].proto == "(I)I" and c.methods[1].name == "far")
+  expect(c.methods[2].name == "none" and c.methods[2].access_flags == 1025 and c.methods[2].code_off == 0)
+  for who in ["Math", "LMath;"]
+    let r = exec_dex_method(d, who, "fib", [15])
+    expect(r.ok and r.value == 610 and r.steps > 1000)
+  expect(contains(exec_dex_method(d, "Math", "far", [1]).error, "isn't in this DEX file"))
+  expect(contains(exec_dex_method(d, "Math", "none", [1]).error, "has no code"))
+  expect(contains(exec_dex_method(d, "Math", "fib", [1, 2]).error, "takes 1"))
+  expect(contains(exec_dex_method(d, "Math", "fib", [30]).error, "step budget"))
+  expect(not exec_dex_method(d, "Moth", "fib", [1]).ok and not exec_dex_method(d, "Math", "x", [1]).ok)
+  let e = parse_dex(packed(small_dex(48))) else
+    return
+  expect(e.version == "039")
+
+fn test_math()
+  let min = -2147483648
+  let a = [7, -7, 2147483647, min, -7]
+  let b = [3, 3, 1, -1, 33]
+  let want: [[int]] = [[10, 4, 21, 2, 1, 3, 7, 4, 56, 0, 0], [-4, -10, -21, -2, -1, 1, -5, -6, -56, -1, 536870911], [min, 2147483646, 2147483647, 2147483647, 0, 1, 2147483647, 2147483646, -2, 1073741823, 1073741823], [2147483647, -2147483647, min, min, 0, min, -1, 2147483647, 0, -1, 1], [26, -40, -231, 0, -7, 33, -7, -40, -14, -4, 2147483644]]
+  for i in 0..5
+    for k in 0..11
+      same([144 + k, 513, 15], 3, [a[i], b[i]], want[i][k])
+      same([8624 + k, 271], 3, [a[i], b[i]], want[i][k])
+      let n = bit_and(b[i], 255)
+      if k != 1
+        same([216 + k, n * 256 + 1, 15], 2, [a[i]], want[i][k])
+      if k < 8 and k != 1
+        same([4304 + k, bit_and(b[i], 65535), 15], 2, [a[i]], want[i][k])
+  # rsub
+  same([4305, 65534, 15], 2, [5], -7)
+  same([217, 65025, 15], 2, [5], -7)
+  same([4219, 15], 2, [min], min)
+  same([4220, 15], 2, [5], -6)
+  bad([147, 513, 15], 3, [1, 0], "divide by zero")
+  bad([220, 1, 15], 2, [1], "divide by zero")
+
+fn test_moves_and_ifs()
+  same([61458, 15], 1, [], -1)
+  same([28690, 15], 1, [], 7)
+  same([19, 32768, 15], 1, [], -32768)
+  same([20, 22136, 37428, 15], 1, [], -1842063752)
+  same([21, 32768, 15], 1, [], -2147483648)
+  same([4097, 15], 2, [9], 9)
+  same([2, 1, 15], 2, [9], 9)
+  same([14], 1, [], 0)
+  same([553, 2, 0, 15], 1, [3], 3) 
+  # if: 1 when it holds, else 0
+  let holds: [[int]] = [[0, 1, 1, 0, 0, 1], [1, 0, 0, 1, 0, 1], [0, 1, 0, 1, 1, 0]]
+  for i, x in [-1, 0, 1]
+    for k in 0..6
+      same([8498 + k, 4, 18, 15, 4114, 15], 3, [x, 0], holds[i][k])
+      same([312 + k, 4, 18, 15, 4114, 15], 2, [x], holds[i][k])
+  bad([40], 1, [], "step budget")
+  bad([65320], 1, [], "ran out")
+  bad([0], 1, [], "ran out")
+  bad([1295], 1, [], "register v5")
+  bad([255], 1, [], "unsupported opcode 255")
+
+# Fills an array with its places and adds them up: v0 array, v1 i, v2 sum, v3 n
+fn test_arrays()
+  let units = [16419, 0, 274, 530, 1057, 16693, 7, 331, 256, 472, 257, 64040, 274, 16693, 8, 836, 256, 12976, 472, 257, 63784, 0, 527]
+  same(units, 5, [10], 45)
+  let get = [4131, 0, 324, 512, 271]
+  bad(get, 3, [2, 2], "length=2; index=2")
+  bad(get, 3, [2, -1], "index=-1")
+  bad(get, 3, [-1, 0], "NegativeArraySize")
+  bad(get, 3, [2000000000, 0], "OutOfMemory")
+  bad([4129, 15], 2, [0], "NullPointer")
+  bad([4129, 15], 2, [77], "isn't an array")
+
+fn axml(wide: bool, names: bool) -> [int]
+  let words = ["versionCode", "versionName", "minSdkVersion", "targetSdkVersion", "name", "manifest", "package", "com.a.b", "1.5", "uses-sdk", "uses-permission", "android.permission.CAMERA", "activity", ".Main", "activity-alias", ".Other"]
+  let ids = [16843291, 16843292, 16843276, 16843376, 16842755]
+  let letters: [int] = []
+  let starts: [int] = []
+  for k, w in words
+    push(starts, length(letters))
+    let word = w
+    if k < 5 and not names
+      word = ""
+    if wide
+      le(letters, length(word), 2)
+      for i in 0..length(word)
+        le(letters, word[i], 2)
+      le(letters, 0, 2)
+    else
+      push(letters, length(word), length(word))
+      for i in 0..length(word)
+        push(letters, word[i])
+      push(letters, 0)
+  while length(letters) % 4 != 0
+    push(letters, 0)
+  let body: [int] = []
+  let flags = 256
+  if wide
+    flags = 0
+  le(body, 1, 2)
+  le(body, 28, 2)
+  le(body, 28 + 64 + length(letters), 4)
+  for n in [16, 0, flags, 92, 0]
+    le(body, n, 4)
+  for s in starts
+    le(body, s, 4)
+  push_all(body, letters)
+  le(body, 384, 2)
+  le(body, 8, 2)
+  le(body, 28, 4)
+  for n in ids
+    le(body, n, 4)
+  tag(body, 5, [0, -1, 16, 7, 1, -1, 3, 8, 6, 7, 3, 7])
+  tag(body, 9, [2, -1, 16, 26, 3, -1, 17, 34])
+  tag(body, 10, [4, 11, 3, 11])
+  tag(body, 12, [4, -1, 3, 13])
+  tag(body, 14, [4, -1, 3, 15])
+  let out: [int] = []
+  le(out, 3, 2)
+  le(out, 8, 2)
+  le(out, 8 + length(body), 4)
+  push_all(out, body)
+  return out
+
+fn tag(out: [int], word: int, facts: [int])
+  let count = length(facts) // 4
+  le(out, 258, 2)
+  le(out, 16, 2)
+  le(out, 36 + count * 20, 4)
+  for n in [1, -1, -1, word]
+    le(out, n, 4)
+  le(out, 20, 2)
+  le(out, 20, 2)
+  le(out, count, 2)
+  le(out, 0, 6)
+  for i in 0..count
+    le(out, -1, 4)
+    le(out, facts[i * 4], 4)
+    le(out, facts[i * 4 + 1], 4)
+    le(out, 8, 2)
+    le(out, 0, 1)
+    le(out, facts[i * 4 + 2], 1)
+    le(out, facts[i * 4 + 3], 4)
+
+fn test_axml()
+  for k in 0..4
+    let m = try decode_axml(packed(axml(k % 2 == 1, k < 2)))
+    expect(m.package_name == "com.a.b" and m.version_name == "1.5" and m.version_code == 7)
+    expect(m.min_sdk == 26 and m.target_sdk == 34)
+    expect(m.permissions == ["android.permission.CAMERA"] and m.activities == [".Main", ".Other"])
+
+fn count_of(e: ElfInfo, api: int, kind: text) -> int
+  let n = 0
+  let all = audit_android_elf(e, "arm64-v8a", api)
+  for f in all
+    if f.severity == kind
+      n += 1
+  return n
+
+fn test_bionic()
+  let e = ElfInfo(machine=183, min_load_align=16384, needed=["libc.so", "liblog.so"], imports=["read", "posix_spawn", "memfd_create", "execvpe", "epoll_create"])
+  expect(count_of(e, 26, "error") == 2 and count_of(e, 28, "error") == 1 and count_of(e, 30, "error") == 0 and count_of(e, 0, "error") == 2)
+  e.imports = ["pthread_cancel", "__errno_location", "backtrace"]
+  expect(count_of(e, 32, "error") == 3 and count_of(e, 36, "error") == 2)
+  e.imports = []
+  e.needed = ["libc.so.6", "libX11.so.6"]
+  expect(count_of(e, 35, "error") == 2)
+  e.needed = []
+  e.min_load_align = 4096
+  expect(count_of(e, 35, "warn") == 1 and count_of(e, 35, "error") == 0)
+  e.min_load_align = 0
+  expect(count_of(e, 35, "error") == 1)
+
+fn test_syscalls()
+  let nrs = [0, 9, 39, 60, 186, 202, 228, 231, 257, 318, 334, 435, 451]
+  let names = ["read", "mmap", "getpid", "exit", "gettid", "futex", "clock_gettime", "exit_group", "openat", "getrandom", "rseq", "clone3", "cachestat"]
+  for i, n in nrs
+    expect(syscall_name("x86_64", n) == names[i])
+  let arm = [63, 64, 56, 57, 80, 222, 226, 215, 214, 29, 172, 178, 93, 94, 113, 278, 198, 203, 206, 207, 98, 220, 101, 260, 291, 293, 435]
+  let called = ["read", "write", "openat", "close", "fstat", "mmap", "mprotect", "munmap", "brk", "ioctl", "getpid", "gettid", "exit", "exit_group", "clock_gettime", "getrandom", "socket", "connect", "sendto", "recvfrom", "futex", "clone", "nanosleep", "wait4", "statx", "rseq", "clone3"]
+  for i, n in arm
+    expect(syscall_name("arm64", n) == called[i])
+  for n in [-1, 250, 400, 473, 99999]
+    expect(syscall_name("arm64", n) == "unknown")
+  expect(syscall_name("mips", 1) == "unknown")
+
+# Puts a number of `count` bytes over what is at `at`.
+fn over(b: bytes, at: int, n: int, count: int)
+  let rest = n
+  for i in 0..count
+    put_byte(b, at + i, bit_and(rest, 255))
+    rest = shift_right(rest, 8)
+
+fn words_at(b: bytes, at: int, word: text)
+  for i in 0..length(word)
+    put_byte(b, at + i, word[i])
+
+# A ZIP with these names, stored unless `methods` says 8, and maybe an APK signing block of version 2.
+fn make_zip(names: [text], contents: [bytes], methods: [int], sizes: [int], signed_v2: bool) -> bytes
+  let out: [int] = []
+  let places: [int] = []
+  for i, name in names
+    push(places, length(out))
+    le(out, 67324752, 4)
+    for n in [20, 0, methods[i], 0, 0]
+      le(out, n, 2)
+    for n in [0, length(contents[i]), sizes[i]]
+      le(out, n, 4)
+    le(out, length(name), 2)
+    le(out, 0, 2)
+    for k in 0..length(name)
+      push(out, name[k])
+    for k in 0..length(contents[i])
+      push(out, get_byte(contents[i], k))
+  if signed_v2
+    le(out, 36, 8)
+    le(out, 4, 8)
+    le(out, 1896449818, 4)
+    le(out, 36, 8)
+    for c in [65, 80, 75, 32, 83, 105, 103, 32, 66, 108, 111, 99, 107, 32, 52, 50]
+      push(out, c)
+  let directory = length(out)
+  for i, name in names
+    le(out, 33639248, 4)
+    for n in [20, 20, 0, methods[i], 0, 0]
+      le(out, n, 2)
+    for n in [0, length(contents[i]), sizes[i]]
+      le(out, n, 4)
+    for n in [length(name), 0, 0, 0, 0]
+      le(out, n, 2)
+    le(out, 0, 4)
+    le(out, places[i], 4)
+    for k in 0..length(name)
+      push(out, name[k])
+  let size = length(out) - directory
+  le(out, 101010256, 4)
+  for n in [0, 0, length(names), length(names)]
+    le(out, n, 2)
+  le(out, size, 4)
+  le(out, directory, 4)
+  le(out, 0, 2)
+  return packed(out)
+
+# An ELF64 shared library that needs nothing and imports these names.
+fn make_elf(machine: int, imports: [text]) -> bytes
+  let count = length(imports) + 1
+  let symbols = 264
+  let strings = symbols + 24 * count
+  let size = strings + 1
+  for name in imports
+    size += length(name) + 1
+  let b = bytes(size)
+  over(b, 0, 1179403647, 4)
+  over(b, 4, 2, 1)
+  over(b, 5, 1, 1)
+  over(b, 16, 3, 2)
+  over(b, 18, machine, 2)
+  over(b, 32, 64, 8)
+  over(b, 54, 56, 2)
+  over(b, 56, 2, 2)
+  # PT_LOAD over the whole file, then PT_DYNAMIC.
+  over(b, 64, 1, 4)
+  over(b, 96, size, 8)
+  over(b, 104, size, 8)
+  over(b, 112, 16384, 8)
+  over(b, 120, 2, 4)
+  over(b, 128, 176, 8)
+  over(b, 136, 176, 8)
+  over(b, 152, 80, 8)
+  for i, pair in [[5, strings], [10, size - strings], [6, symbols], [4, 256]]
+    over(b, 176 + i * 16, pair[0], 8)
+    over(b, 184 + i * 16, pair[1], 8)
+  over(b, 260, count, 4)
+  let at = 1
+  for i, name in imports
+    over(b, symbols + 24 * (i + 1), at, 4)
+    over(b, symbols + 24 * (i + 1) + 4, 18, 1)
+    words_at(b, strings + at, name)
+    at += length(name) + 1
+  return b
+
+# A PE64 console program that imports ExitProcess, with its tables inside the headers.
+fn make_pe() -> bytes
+  let b = bytes(352)
+  over(b, 0, 23117, 2)
+  over(b, 60, 64, 4)
+  over(b, 64, 17744, 4)
+  over(b, 68, 34404, 2)
+  over(b, 70, 1, 2)
+  over(b, 84, 128, 2)
+  over(b, 88, 523, 2)
+  over(b, 148, 352, 4)
+  over(b, 156, 3, 2)
+  over(b, 196, 2, 4)
+  over(b, 208, 256, 4)
+  over(b, 212, 40, 4)
+  words_at(b, 216, ".text")
+  over(b, 256, 312, 4)
+  over(b, 268, 296, 4)
+  words_at(b, 296, "KERNEL32.dll")
+  over(b, 312, 328, 8)
+  words_at(b, 330, "ExitProcess")
+  return b
+
+# An arm64 program for macOS 14 that links libSystem.
+fn make_macho() -> bytes
+  let b = bytes(112)
+  over(b, 0, 4277009103, 4)
+  over(b, 4, 16777228, 4)
+  over(b, 12, 2, 4)
+  over(b, 16, 2, 4)
+  over(b, 20, 80, 4)
+  over(b, 32, 12, 4)
+  over(b, 36, 56, 4)
+  over(b, 40, 24, 4)
+  words_at(b, 56, "/usr/lib/libSystem.B.dylib")
+  over(b, 88, 50, 4)
+  over(b, 92, 24, 4)
+  over(b, 96, 1, 4)
+  over(b, 100, 917504, 4)
+  return b
+
+fn make_fat() -> bytes
+  let thin = make_macho()
+  let b = bytes(64 + length(thin))
+  for i, n in [3405691582, 1, 16777228, 0, 64, length(thin)]
+    for k in 0..4
+      put_byte(b, i * 4 + k, bit_and(shift_right(n, 24 - 8 * k), 255))
+  put_bytes(b, 64, thin)
+  return b
+
+fn test_detect_formats()
+  let dex = packed(small_dex(53))
+  expect(detect_format(dex) == Format.dex)
+  let size = length(dex)
+  expect(detect_format(make_zip(["classes.dex"], [dex], [0], [size], false)) == Format.apk)
+  expect(detect_format(make_zip(["a.txt"], [packed([1])], [0], [1], false)) == Format.zip)
+  expect(detect_format(make_elf(62, [])) == Format.elf64_x64)
+  expect(detect_format(make_elf(183, [])) == Format.elf64_arm64)
+  expect(detect_format(make_pe()) == Format.pe64)
+  expect(detect_format(make_macho()) == Format.macho64_arm64)
+  expect(detect_format(make_fat()) == Format.macho_fat)
+  expect(detect_format(packed([1, 2, 3])) == Format.unknown)
+
+# 700 letters that .NET's DeflateStream packed into a block with its own Huffman trees.
+fn test_zip_deflate_and_signature()
+  let squeezed = packed([77, 82, 137, 145, 196, 48, 8, 107, 133, 214, 144, 232, 191, 134, 211, 227, 220, 108, 102, 215, 113, 48, 232, 1, 99, 8, 206, 46, 112, 231, 149, 187, 203, 133, 86, 255, 29, 184, 1, 179, 223, 105, 98, 50, 230, 168, 29, 181, 160, 135, 139, 203, 139, 51, 42, 197, 1, 243, 80, 148, 16, 92, 197, 214, 240, 135, 57, 199, 67, 37, 46, 81, 187, 34, 245, 28, 4, 136, 22, 161, 159, 212, 141, 18, 70, 7, 206, 237, 51, 150, 226, 207, 139, 92, 4, 214, 58, 38, 132, 8, 107, 212, 220, 74, 102, 67, 14, 188, 51, 219, 168, 146, 10, 180, 19, 135, 163, 97, 106, 166, 94, 192, 152, 88, 131, 224, 31, 196, 185, 106, 87, 116, 27, 139, 78, 184, 229, 93, 91, 22, 158, 139, 105, 201, 79, 85, 40, 119, 90, 92, 171, 222, 78, 146, 61, 130, 186, 168, 67, 146, 6, 191, 126, 7, 36, 109, 50, 142, 229, 30, 218, 189, 143, 36, 172, 236, 28, 84, 170, 225, 168, 193, 124, 30, 222, 115, 111, 229, 155, 19, 126, 164, 86, 216, 55, 73, 148, 114, 191, 4, 102, 60, 102, 209, 100, 15, 248, 60, 180, 99, 135, 22, 167, 245, 227, 215, 187, 43, 53, 251, 0, 209, 171, 196, 234, 68, 175, 88, 222, 220, 253, 182, 205, 19, 226, 239, 165, 202, 105, 106, 92, 254, 6, 87, 203, 243, 7])
+  let plain = bytes(700)
+  let x = 1
+  let letters = "aaaaaaaabbbbccd "
+  for i in 0..700
+    x = (x * 75 + 74) % 65537
+    put_byte(plain, i, letters[x // 16 % 16])
+  let data = make_zip(["big.txt", "raw.txt"], [squeezed, packed([104, 105])], [8, 0], [700, 2], true)
+  let archive = try parse_zip(data)
+  expect(archive.has_apk_v2_sig and length(archive.entries) == 2)
+  let big = find_entry(archive, "big.txt")
+  let small = find_entry(archive, "raw.txt")
+  expect(big and small)
+  if big and small
+    let out = try extract_entry(data, big)
+    expect(length(out) == 700)
+    for i in 0..700
+      expect(get_byte(out, i) == get_byte(plain, i))
+    let two = try extract_entry(data, small)
+    expect(length(two) == 2 and get_byte(two, 1) == 105)
+  let unsigned = try parse_zip(make_zip(["a"], [packed([1])], [0], [1], false))
+  expect(not unsigned.has_apk_v2_sig)
+
+fn test_elf_and_bionic_audit()
+  for machine in [62, 183]
+    let info = try parse_elf64(make_elf(machine, ["posix_spawn_file_actions_addclosefrom_np", "getrandom", "arc4random_buf"]))
+    expect(info.imports == ["posix_spawn_file_actions_addclosefrom_np", "getrandom", "arc4random_buf"])
+    let abi = "arm64-v8a"
+    if machine == 62
+      abi = "x86_64"
+    let found = audit_android_elf(info, abi, 26)
+    expect(length(found) == 2)
+    for f in found
+      expect(f.severity == "error" and not contains(f.message, "arc4random_buf"))
+    expect(contains(found[0].message, "addclosefrom_np") and contains(found[1].message, "getrandom"))
+  let clean = try parse_elf64(make_elf(183, ["arc4random_buf"]))
+  expect(length(audit_android_elf(clean, "arm64-v8a", 26)) == 0)
+
+fn test_pe_and_macho()
+  let p = try parse_pe(make_pe())
+  expect(p.arch == "x86_64" and p.is_pe64 and p.subsystem == 3 and p.sections == [".text"])
+  expect(length(p.imports) == 1 and p.imports[0].dll == "KERNEL32.dll" and p.imports[0].functions == ["ExitProcess"])
+  for data in [make_macho(), make_fat()]
+    let m = try parse_macho(data)
+    expect(length(m.slices) == 1 and m.slices[0].arch == "arm64" and m.slices[0].min_os == "14.0.0")
+    expect(m.slices[0].dylibs == ["/usr/lib/libSystem.B.dylib"])

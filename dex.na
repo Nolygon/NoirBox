@@ -1,0 +1,464 @@
+# Reads the programs of Android apps, and runs the methods in them that only work with ints.
+# https://source.android.com/docs/core/runtime/dex-format
+# https://source.android.com/docs/core/runtime/dalvik-bytecode
+use bytes_io
+
+record DexMethod class_name="" name="" proto="" access_flags=0 code_off=0 regs=0 ins=0 insns:[int]
+record DexClass name="" super_name="" methods:[DexMethod]
+# What the number in an `invoke` stands for. `at_class` is -1 when the method isn't in this file.
+record DexRef class_name="" name="" proto="" at_class=-1 at_method=-1
+record DexFile version="" strings:[text] types:[text] classes:[DexClass] refs:[DexRef]
+
+record DexCursor at=0
+
+fn dex_leb(data: bytes, c: DexCursor) -> int or mistake
+  let leb = read_uleb128(data, c.at)
+  if leb.next <= c.at or leb.value < 0 or leb.value > 4294967295
+    fail "Invalid DEX LEB128 number"
+  c.at = leb.next
+  return leb.value
+
+# Fails unless `count` things of `size` bytes fit at `off`.
+fn dex_room(data: bytes, off: int, count: int, size: int) or mistake
+  if count > 0 and (off < 0 or off > length(data) or count > (length(data) - off) // size)
+    fail "DEX table outside file"
+
+fn dex_word(words: [text], at: int) -> text or mistake
+  if at < 0 or at >= length(words)
+    fail f"DEX index {at} out of range"
+  return words[at]
+
+# MUTF-8 has 0 in two bytes, and letters above 65535 as two halves of three bytes each.
+fn dex_utf8(raw: text) -> text
+  let plain = true
+  for i in 0..length(raw)
+    if raw[i] == 192 or raw[i] == 237
+      plain = false
+  if plain
+    return raw
+  let out: [int] = []
+  let i = 0
+  while i < length(raw)
+    let c = raw[i]
+    if c == 192 and i + 1 < length(raw) and raw[i + 1] == 128
+      push(out, 0)
+      i += 2
+    else if c == 237 and i + 5 < length(raw) and raw[i + 1] // 16 == 10 and raw[i + 3] == 237 and raw[i + 4] // 16 == 11
+      let high = raw[i + 1] % 16 * 64 + raw[i + 2] % 64
+      let letter = 65536 + high * 1024 + raw[i + 4] % 16 * 64 + raw[i + 5] % 64
+      push(out, 240 + letter // 262144)
+      push(out, 128 + letter // 4096 % 64)
+      push(out, 128 + letter // 64 % 64)
+      push(out, 128 + letter % 64)
+      i += 6
+    else
+      push(out, c)
+      i += 1
+  return from_bytes(out)
+
+fn dex_strings(data: bytes, dex: DexFile) or mistake
+  let count = u32_le(data, 56)
+  let table = u32_le(data, 60)
+  try dex_room(data, table, count, 4)
+  let total = 0
+  for i in 0..count
+    let c = DexCursor(at=u32_le(data, table + i * 4))
+    # How long it is in UTF-16, which nothing here needs.
+    try dex_leb(data, c)
+    let raw = read_cstr(data, c.at, length(data))
+    total += length(raw)
+    if c.at + length(raw) >= length(data)
+      fail "Unterminated DEX string"
+    # Strings in a damaged file could all share the same bytes and fill the memory.
+    if total > length(data)
+      fail "Overlapping DEX strings"
+    push(dex.strings, dex_utf8(raw))
+
+# Such as `(II)I`.
+fn dex_proto(data: bytes, dex: DexFile, at: int) -> text or mistake
+  let out = "("
+  let list = u32_le(data, at + 8)
+  if list != 0
+    try dex_room(data, list, 1, 4)
+    let count = u32_le(data, list)
+    if count > 255
+      fail "Too many DEX parameters"
+    try dex_room(data, list + 4, count, 2)
+    for i in 0..count
+      out += try dex_word(dex.types, u16_le(data, list + 4 + i * 2))
+  return out + ")" + try dex_word(dex.types, u32_le(data, at + 4))
+
+fn dex_refs(data: bytes, dex: DexFile) or mistake
+  let count = u32_le(data, 72)
+  let table = u32_le(data, 76)
+  try dex_room(data, table, count, 12)
+  let protos: [text] = []
+  for i in 0..count
+    push(protos, try dex_proto(data, dex, table + i * 12))
+  count = u32_le(data, 88)
+  table = u32_le(data, 92)
+  try dex_room(data, table, count, 8)
+  for i in 0..count
+    let at = table + i * 8
+    push(dex.refs, DexRef(class_name=try dex_word(dex.types, u16_le(data, at)), proto=try dex_word(protos, u16_le(data, at + 2)), name=try dex_word(dex.strings, u32_le(data, at + 4))))
+
+fn dex_code(data: bytes, m: DexMethod) or mistake
+  try dex_room(data, m.code_off, 1, 16)
+  m.regs = u16_le(data, m.code_off)
+  m.ins = u16_le(data, m.code_off + 2)
+  let count = u32_le(data, m.code_off + 12)
+  try dex_room(data, m.code_off + 16, count, 2)
+  if m.ins > m.regs
+    fail "DEX method has more arguments than registers"
+  for i in 0..count
+    push(m.insns, u16_le(data, m.code_off + 16 + i * 2))
+
+# Gives back how many units of code it read.
+fn dex_class_data(data: bytes, dex: DexFile, c: DexClass, off: int) -> int or mistake
+  let cursor = DexCursor(at=off)
+  let sizes: [int] = []
+  for i in 0..4
+    push(sizes, try dex_leb(data, cursor))
+  for i in 0..sizes[0] + sizes[1]
+    try dex_leb(data, cursor)
+    try dex_leb(data, cursor)
+  let units = 0
+  # First the direct methods, then the virtual ones, whose numbers begin again.
+  for part in 2..4
+    let index = 0
+    for i in 0..sizes[part]
+      index += try dex_leb(data, cursor)
+      let flags = try dex_leb(data, cursor)
+      let code = try dex_leb(data, cursor)
+      if index >= length(dex.refs)
+        fail "DEX method index out of range"
+      let ref = dex.refs[index]
+      let m = DexMethod(class_name=ref.class_name, name=ref.name, proto=ref.proto, access_flags=flags, code_off=code)
+      # Abstract and native methods have none.
+      if code != 0
+        try dex_code(data, m)
+      units += length(m.insns)
+      ref.at_class = length(dex.classes)
+      ref.at_method = length(c.methods)
+      push(c.methods, m)
+      # Methods can share code, but only a damaged file does it this often.
+      if units > length(data) * 4
+        fail "Too much shared DEX code"
+  return units
+
+fn parse_dex(data: bytes) -> DexFile or mistake
+  # `dex\n`, three digits and a 0.
+  if length(data) < 112 or u32_le(data, 0) != 175662436 or get_byte(data, 7) != 0
+    fail "Missing DEX header"
+  let dex = DexFile(version=read_cstr(data, 4, 3))
+  if not contains(["035", "036", "037", "038", "039", "040", "041"], dex.version)
+    fail f"Unsupported DEX version {dex.version}"
+  if u32_le(data, 40) != 305419896
+    fail "Unsupported DEX byte order"
+  if u32_le(data, 32) > length(data)
+    fail "Truncated DEX file"
+  try dex_strings(data, dex)
+  let count = u32_le(data, 64)
+  let table = u32_le(data, 68)
+  try dex_room(data, table, count, 4)
+  for i in 0..count
+    push(dex.types, try dex_word(dex.strings, u32_le(data, table + i * 4)))
+  try dex_refs(data, dex)
+  count = u32_le(data, 96)
+  table = u32_le(data, 100)
+  try dex_room(data, table, count, 32)
+  let units = 0
+  for i in 0..count
+    let at = table + i * 32
+    let c = DexClass(name=try dex_word(dex.types, u32_le(data, at)))
+    let above = u32_le(data, at + 8)
+    # Only java.lang.Object has no class above it.
+    if above != 4294967295
+      c.super_name = try dex_word(dex.types, above)
+    let inside = u32_le(data, at + 24)
+    if inside != 0
+      units += try dex_class_data(data, dex, c, inside)
+      if units > length(data) * 4
+        fail "Too much shared DEX code"
+    push(dex.classes, c)
+  return dex
+
+record VmResult ok=true value=0 steps=0 error=""
+
+record DexFrame at_class=0 at_method=0 pc=0 regs:[int] result=0
+record DexArray cells:[int]
+# A reference to an array is its place in `arrays` plus 1, so that 0 is null.
+record DexVm frames:[DexFrame] arrays:[DexArray] cells=0 registers=0 steps=0 value=0
+
+const dex_step_limit = 100000
+const dex_cell_limit = 4000000
+const dex_register_limit = 1000000
+
+fn dex_int32(n: int) -> int
+  let low = bit_and(n, 4294967295)
+  if low >= 2147483648
+    return low - 4294967296
+  return low
+
+fn dex_signed(n: int, bits: int) -> int
+  if n >= shift_left(1, bits - 1)
+    return n - shift_left(1, bits)
+  return n
+
+fn dex_get(f: DexFrame, at: int) -> int or mistake
+  if at >= length(f.regs)
+    fail f"register v{at} doesn't exist"
+  return f.regs[at]
+
+fn dex_set(f: DexFrame, at: int, value: int) or mistake
+  if at >= length(f.regs)
+    fail f"register v{at} doesn't exist"
+  f.regs[at] = value
+
+fn dex_unit(m: DexMethod, at: int) -> int or mistake
+  if at < 0 or at >= length(m.insns)
+    fail f"jumped or ran out of the code of {m.class_name}{m.name}"
+  return m.insns[at]
+
+# add, sub, mul, div, rem, and, or, xor, shl, shr and ushr, in the order that all their opcodes have.
+fn dex_math(kind: int, a: int, b: int) -> int or mistake
+  if kind == 0
+    return dex_int32(a + b)
+  if kind == 1
+    return dex_int32(a - b)
+  if kind == 2
+    return dex_int32(a * b)
+  if kind == 3 or kind == 4
+    if b == 0
+      fail "ArithmeticException: divide by zero"
+    # Java rounds towards 0, and `//` rounds down.
+    let whole = abs(a) // abs(b)
+    if (a < 0) != (b < 0)
+      whole = -whole
+    if kind == 3
+      return dex_int32(whole)
+    return a - whole * b
+  if kind == 5
+    return bit_and(a, b)
+  if kind == 6
+    return bit_or(a, b)
+  if kind == 7
+    return bit_xor(a, b)
+  let by = bit_and(b, 31)
+  if kind == 8
+    return dex_int32(shift_left(a, by))
+  if kind == 9
+    return shift_right(a, by)
+  return dex_int32(shift_right(bit_and(a, 4294967295), by))
+
+# eq, ne, lt, ge, gt and le.
+fn dex_holds(kind: int, a: int, b: int) -> bool
+  if kind == 0
+    return a == b
+  if kind == 1
+    return a != b
+  if kind == 2
+    return a < b
+  if kind == 3
+    return a >= b
+  if kind == 4
+    return a > b
+  return a <= b
+
+fn dex_check_array(vm: DexVm, ref: int) or mistake
+  if ref == 0
+    fail "NullPointerException: null array"
+  if ref < 0 or ref > length(vm.arrays)
+    fail "a register that isn't an array was used as one"
+
+fn dex_check_cell(vm: DexVm, ref: int, index: int) or mistake
+  try dex_check_array(vm, ref)
+  let size = length(vm.arrays[ref - 1].cells)
+  if index < 0 or index >= size
+    fail f"ArrayIndexOutOfBoundsException: length={size}; index={index}"
+
+fn dex_enter(dex: DexFile, vm: DexVm, at_class: int, at_method: int, args: [int]) or mistake
+  let m = dex.classes[at_class].methods[at_method]
+  if length(m.insns) == 0
+    fail f"{m.class_name}{m.name} has no code"
+  if length(args) != m.ins or m.ins > m.regs
+    fail f"{m.class_name}{m.name} takes {m.ins} arguments and got {length(args)}"
+  if vm.registers + m.regs > dex_register_limit
+    fail "StackOverflowError"
+  vm.registers += m.regs
+  # The arguments are in the last registers.
+  let regs = filled(m.regs - m.ins, 0)
+  for n in args
+    push(regs, dex_int32(n))
+  push(vm.frames, DexFrame(at_class=at_class, at_method=at_method, regs=regs))
+
+fn dex_leave(vm: DexVm, value: int)
+  let done = pop(vm.frames)
+  vm.registers -= length(done.regs)
+  if length(vm.frames) == 0
+    vm.value = value
+  else
+    vm.frames[length(vm.frames) - 1].result = value
+
+fn dex_invoke(dex: DexFile, vm: DexVm, f: DexFrame, count: int, fifth: int, index: int, four: int) or mistake
+  if index >= length(dex.refs)
+    fail f"method {index} doesn't exist"
+  let ref = dex.refs[index]
+  if ref.at_class < 0
+    fail f"{ref.class_name}{ref.name}{ref.proto} isn't in this DEX file"
+  if bit_and(dex.classes[ref.at_class].methods[ref.at_method].access_flags, 8) == 0
+    fail f"IncompatibleClassChangeError: {ref.class_name}{ref.name} isn't static"
+  if count > 5
+    fail "invoke-static with more than 5 arguments"
+  let args: [int] = []
+  for i in 0..count
+    let from = fifth
+    if i < 4
+      from = bit_and(shift_right(four, i * 4), 15)
+    push(args, try dex_get(f, from))
+  try dex_enter(dex, vm, ref.at_class, ref.at_method, args)
+
+# Runs one instruction. `a` has 8 bits, and `low` and `high` are the halves of it.
+fn dex_step(dex: DexFile, vm: DexVm) or mistake
+  let f = vm.frames[length(vm.frames) - 1]
+  let m = dex.classes[f.at_class].methods[f.at_method]
+  let pc = f.pc
+  let unit = try dex_unit(m, pc)
+  let op = unit % 256
+  let a = unit // 256
+  let low = a % 16
+  let high = a // 16
+  # Those with one unit.
+  f.pc = pc + 1
+  if op == 0
+    return
+  # The ones for objects do the same with a reference to an array.
+  if op == 1 or op == 7
+    try dex_set(f, low, dex_get(f, high))
+    return
+  if op == 10 or op == 12
+    try dex_set(f, a, f.result)
+    return
+  if op == 14
+    dex_leave(vm, 0)
+    return
+  if op == 15 or op == 17
+    let value = try dex_get(f, a)
+    dex_leave(vm, value)
+    return
+  if op == 18
+    try dex_set(f, low, dex_signed(high, 4))
+    return
+  if op == 33
+    let ref = try dex_get(f, high)
+    try dex_check_array(vm, ref)
+    try dex_set(f, low, length(vm.arrays[ref - 1].cells))
+    return
+  if op == 40
+    f.pc = pc + dex_signed(a, 8)
+    return
+  if op == 123
+    try dex_set(f, low, dex_int32(-(try dex_get(f, high))))
+    return
+  if op == 124
+    try dex_set(f, low, -1 - dex_get(f, high))
+    return
+  if op >= 176 and op <= 186
+    try dex_set(f, low, dex_math(op - 176, dex_get(f, low), dex_get(f, high)))
+    return
+  # Those with two.
+  let known = op == 2 or op == 8 or op == 19 or op == 20 or op == 21 or op == 35 or op == 41 or op >= 50 and op <= 61 or op == 68 or op == 75 or op == 113 or op >= 144 and op <= 154 or op >= 208 and op <= 226
+  if not known
+    fail f"unsupported opcode {op} at {pc} in {m.class_name}{m.name}"
+  let next = try dex_unit(m, pc + 1)
+  f.pc = pc + 2
+  if op == 2 or op == 8
+    try dex_set(f, a, dex_get(f, next))
+  else if op == 19
+    try dex_set(f, a, dex_signed(next, 16))
+  else if op == 20
+    f.pc = pc + 3
+    try dex_set(f, a, dex_int32(next + 65536 * dex_unit(m, pc + 2)))
+  else if op == 21
+    try dex_set(f, a, dex_int32(next * 65536))
+  else if op == 35
+    let size = try dex_get(f, high)
+    if size < 0
+      fail f"NegativeArraySizeException: {size}"
+    # An empty one counts too, because it takes memory as well.
+    vm.cells += size + 1
+    if vm.cells > dex_cell_limit
+      fail "OutOfMemoryError"
+    push(vm.arrays, DexArray(cells=filled(size, 0)))
+    try dex_set(f, low, length(vm.arrays))
+  else if op == 41
+    f.pc = pc + dex_signed(next, 16)
+  else if op >= 50 and op <= 55
+    if dex_holds(op - 50, try dex_get(f, low), try dex_get(f, high))
+      f.pc = pc + dex_signed(next, 16)
+  else if op >= 56 and op <= 61
+    if dex_holds(op - 56, try dex_get(f, a), 0)
+      f.pc = pc + dex_signed(next, 16)
+  else if op == 68 or op == 75
+    let ref = try dex_get(f, next % 256)
+    let index = try dex_get(f, next // 256)
+    try dex_check_cell(vm, ref, index)
+    if op == 68
+      try dex_set(f, a, vm.arrays[ref - 1].cells[index])
+    else
+      vm.arrays[ref - 1].cells[index] = try dex_get(f, a)
+  else if op == 113
+    f.pc = pc + 3
+    let four = try dex_unit(m, pc + 2)
+    try dex_invoke(dex, vm, f, high, low, next, four)
+  else if op <= 154
+    try dex_set(f, a, dex_math(op - 144, dex_get(f, next % 256), dex_get(f, next // 256)))
+  else
+    # With a number of 16 bits, and from 216 on with one of 8.
+    let into = low
+    let left = high
+    let right = dex_signed(next, 16)
+    let kind = op - 208
+    if op >= 216
+      into = a
+      left = next % 256
+      right = dex_signed(next // 256, 8)
+      kind = op - 216
+    let value = try dex_get(f, left)
+    if kind == 1
+      # rsub: the number minus the register.
+      try dex_set(f, into, dex_math(1, right, value))
+    else
+      try dex_set(f, into, dex_math(kind, value, right))
+
+fn dex_run(dex: DexFile, vm: DexVm) or mistake
+  while length(vm.frames) > 0
+    if vm.steps >= dex_step_limit
+      fail f"step budget of {dex_step_limit} used up"
+    vm.steps += 1
+    try dex_step(dex, vm)
+
+# `class_name` is `LMath;`, `com.foo.Math` or `com/foo/Math`. When several methods have the name, it takes the one with this many
+# arguments. An array that comes back is a number that means nothing outside.
+fn exec_dex_method(dex: DexFile, class_name: text, method_name: text, args: [int]) -> VmResult
+  let wanted = replace(class_name, ".", "/")
+  if not (starts_with(wanted, "L") and ends_with(wanted, ";"))
+    wanted = "L" + wanted + ";"
+  let at_class = -1
+  let at_method = -1
+  for i, c in dex.classes
+    if c.name == wanted and at_class < 0
+      at_class = i
+      for k, m in c.methods
+        if m.name == method_name and (at_method < 0 or m.ins == length(args) and c.methods[at_method].ins != m.ins)
+          at_method = k
+  if at_class < 0
+    return VmResult(ok=false, error=f"class {class_name} not found")
+  if at_method < 0
+    return VmResult(ok=false, error=f"method {method_name} not found in {class_name}")
+  let vm = DexVm()
+  dex_enter(dex, vm, at_class, at_method, args) else problem
+    return VmResult(ok=false, error=problem.message)
+  dex_run(dex, vm) else problem
+    return VmResult(ok=false, steps=vm.steps, error=problem.message)
+  return VmResult(value=vm.value, steps=vm.steps)

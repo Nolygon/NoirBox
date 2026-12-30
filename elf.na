@@ -1,0 +1,211 @@
+use bytes_io
+
+record ElfSegment ptype=0 flags=0 offset=0 vaddr=0 filesz=0 memsz=0 align=0
+record ElfInfo machine=0 arch="" is_pie=false entry=0 segments:[ElfSegment] needed:[text] imports:[text] exports:[text] rela_count=0 min_load_align=0
+
+record ElfRange start=0 size=0
+record ElfDynamic
+  needed:[int]
+  strings=-1
+  string_size=-1
+  symbols=-1
+  symbol_size=24
+  hash=-1
+  gnu_hash=-1
+  rela=-1
+  rela_size=0
+  rela_entry=24
+  jump=-1
+  jump_size=0
+  plt_kind=7
+
+# Dynamic pointers are virtual addresses. Only the file-backed part is readable.
+fn elf_range(info: ElfInfo, address: int) -> ElfRange or mistake
+  for s in info.segments
+    if s.ptype == 1 and address >= s.vaddr and (address < 0) == (s.vaddr < 0)
+      let delta = address - s.vaddr
+      if delta < s.filesz
+        return ElfRange(start=s.offset + delta, size=s.filesz - delta)
+  fail "ELF address outside load segments"
+
+fn elf_dynamic(data: bytes, s: ElfSegment) -> ElfDynamic or mistake
+  let d = ElfDynamic()
+  for i in 0..(s.filesz // 16)
+    let at = s.offset + i * 16
+    let tag = u64_le(data, at)
+    let v = u64_le(data, at + 8)
+    if tag == 0
+      return d
+    if tag == 1
+      push(d.needed, v)
+    else if tag == 2
+      d.jump_size = v
+    else if tag == 4
+      d.hash = v
+    else if tag == 5
+      d.strings = v
+    else if tag == 6
+      d.symbols = v
+    else if tag == 7
+      d.rela = v
+    else if tag == 8
+      d.rela_size = v
+    else if tag == 9
+      d.rela_entry = v
+    else if tag == 10
+      d.string_size = v
+    else if tag == 11
+      d.symbol_size = v
+    else if tag == 20
+      d.plt_kind = v
+    else if tag == 23
+      d.jump = v
+    else if tag == 1879047925  # DT_GNU_HASH
+      d.gnu_hash = v
+  fail "Unterminated ELF dynamic table"
+
+fn elf_symbol_count(data: bytes, info: ElfInfo, d: ElfDynamic, symbols: ElfRange, strings: ElfRange) -> int or mistake
+  if d.hash != -1
+    let h = try elf_range(info, d.hash)
+    if h.size < 8
+      fail "Truncated ELF hash header"
+    return u32_le(data, h.start + 4)
+  if d.gnu_hash != -1
+    let h = try elf_range(info, d.gnu_hash)
+    if h.size < 16
+      fail "Truncated GNU hash header"
+    let buckets = u32_le(data, h.start)
+    let first = u32_le(data, h.start + 4)
+    let skip = 16 + u32_le(data, h.start + 8) * 8
+    if skip + buckets * 4 > h.size
+      fail "Truncated GNU hash buckets"
+    # Each bucket indexes a contiguous chain. Only the last one needs walking.
+    let last = 0
+    for i in 0..buckets
+      let index = u32_le(data, h.start + skip + i * 4)
+      if index > last
+        last = index
+    if last == 0
+      # Some linkers emit symoffset=1 even when there are un-hashed imports.
+      if first <= 1 and strings.start > symbols.start
+        let end = strings.start
+        if h.start > symbols.start and h.start < end
+          end = h.start
+        return (end - symbols.start) // d.symbol_size
+      return first
+    if last < first
+      fail "Invalid GNU hash bucket"
+    let cursor = skip + (buckets + last - first) * 4
+    while cursor <= h.size - 4
+      last += 1
+      if u32_le(data, h.start + cursor) % 2 == 1
+        return last
+      cursor += 4
+    fail "Unterminated GNU hash chain"
+  if strings.start > symbols.start
+    return (strings.start - symbols.start) // d.symbol_size
+  return 0
+
+fn elf_string(data: bytes, strings: ElfRange, offset: int) -> text or mistake
+  if offset < 0 or offset >= strings.size
+    fail "Invalid ELF string offset"
+  return read_cstr(data, strings.start + offset, strings.size - offset)
+
+fn elf_tables(data: bytes, info: ElfInfo, d: ElfDynamic) or mistake
+  if d.rela_entry < 24 or d.rela_size < 0 or d.jump_size < 0
+    fail "Invalid ELF relocation sizes"
+  if d.rela_size > 0
+    let r = try elf_range(info, d.rela)
+    if d.rela_size > r.size or d.rela_size % d.rela_entry != 0
+      fail "Invalid ELF RELA table"
+    info.rela_count = d.rela_size // d.rela_entry
+  if d.jump_size > 0 and d.plt_kind == 7
+    let j = try elf_range(info, d.jump)
+    if d.jump_size > j.size or d.jump_size % d.rela_entry != 0
+      fail "Invalid ELF PLT relocations"
+    info.rela_count += d.jump_size // d.rela_entry
+  if length(d.needed) == 0 and d.symbols == -1
+    return
+  let strings = try elf_range(info, d.strings)
+  if d.string_size < -1 or d.string_size > strings.size
+    fail "Invalid ELF string table size"
+  if d.string_size >= 0
+    strings.size = d.string_size
+  for index in d.needed
+    push(info.needed, try elf_string(data, strings, index))
+  if d.symbols == -1
+    return
+  if d.symbol_size < 24
+    fail "Invalid ELF symbol size"
+  let symbols = try elf_range(info, d.symbols)
+  let count = try elf_symbol_count(data, info, d, symbols, strings)
+  if count > symbols.size // d.symbol_size
+    fail "Truncated ELF symbol table"
+  for i in 0..count
+    let at = symbols.start + i * d.symbol_size
+    let index = u32_le(data, at)
+    if index == 0
+      continue
+    let binding = get_byte(data, at + 4) // 16
+    let name = try elf_string(data, strings, index)
+    if name == ""
+      continue
+    if u16_le(data, at + 6) == 0
+      push(info.imports, name)
+    else if binding == 1 or binding == 2
+      push(info.exports, name)
+
+fn parse_elf64(data: bytes) -> ElfInfo or mistake
+  if length(data) < 64 or u32_le(data, 0) != 1179403647 or get_byte(data, 4) != 2 or get_byte(data, 5) != 1
+    fail "Expected little-endian ELF64"
+  let info = ElfInfo(machine=u16_le(data, 18), arch="unknown", is_pie=u16_le(data, 16) == 3, entry=u64_le(data, 24))
+  if info.machine == 62
+    info.arch = "x86_64"
+  else if info.machine == 183
+    info.arch = "arm64"
+  let start = u64_le(data, 32)
+  let stride = u16_le(data, 54)
+  let count = u16_le(data, 56)
+  if start < 0 or start > length(data) - stride * count or (count > 0 and stride < 56)
+    fail "Invalid ELF program header table"
+  let loaded = false
+  for i in 0..count
+    let at = start + i * stride
+    let s = ElfSegment(ptype=u32_le(data, at), flags=u32_le(data, at + 4), offset=u64_le(data, at + 8), vaddr=u64_le(data, at + 16), filesz=u64_le(data, at + 32), memsz=u64_le(data, at + 40), align=u64_le(data, at + 48))
+    if s.filesz < 0 or s.offset < 0 or (s.filesz > 0 and s.offset > length(data) - s.filesz)
+      fail "ELF segment outside file"
+    push(info.segments, s)
+    if s.ptype == 1
+      if not loaded or s.align < info.min_load_align
+        info.min_load_align = s.align
+      loaded = true
+  for s in info.segments
+    if s.ptype == 2 and s.filesz > 0
+      try elf_tables(data, info, elf_dynamic(data, s))
+      break
+  return info
+
+fn test_elf_sectionless()
+  let data = bytes(240)
+  for i, v in [127, 69, 76, 70, 2, 1, 1]
+    put_byte(data, i, v)
+  put_byte(data, 16, 3)
+  put_byte(data, 18, 183)
+  put_byte(data, 32, 64)
+  put_byte(data, 54, 56)
+  put_byte(data, 56, 2)
+  put_byte(data, 64, 1)
+  put_byte(data, 96, 240)
+  put_byte(data, 104, 240)
+  put_byte(data, 113, 16)
+  put_byte(data, 120, 2)
+  put_byte(data, 128, 176)
+  put_byte(data, 152, 48)
+  put_byte(data, 176, 5)
+  put_byte(data, 184, 224)
+  put_byte(data, 192, 1)
+  put_byte(data, 200, 1)
+  put_byte(data, 225, 97)
+  let info = try parse_elf64(data)
+  expect(info.is_pie and info.arch == "arm64" and info.min_load_align == 4096)
+  expect(info.needed == ["a"])

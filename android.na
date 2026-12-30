@@ -1,0 +1,295 @@
+# Whether an app for Android can run on a version of it: its manifest, its classes and what its libraries need.
+use bytes_io
+use zip
+use elf
+use dex
+
+record AuditFinding severity="" abi="" message=""
+record AndroidManifest package_name="" version_name="" version_code=0 min_sdk=0 target_sdk=0 permissions:[text] activities:[text]
+record AndroidReport manifest:AndroidManifest dex_classes=0 dex_methods=0 abis:[text] has_v2_sig=false findings:[AuditFinding]
+
+# https://android.googlesource.com/platform/frameworks/base/+/main/libs/androidfw/include/androidfw/ResourceTypes.h
+
+# Where the words of a manifest are, and where the numbers are that Android has for the first of them.
+record AxmlPool count=0 offsets=0 strings=0 end=0 utf8=false ids=0 id_count=0
+
+fn axml_string(data: bytes, pool: AxmlPool, index: int) -> text
+  if index < 0 or index >= pool.count
+    return ""
+  let at = pool.strings + u32_le(data, pool.offsets + index * 4)
+  # The shortest one that isn't empty has 4 bytes in both kinds.
+  if at + 4 > pool.end
+    return ""
+  if not pool.utf8
+    let units = u16_le(data, at)
+    at += 2
+    if units >= 32768
+      units = (units - 32768) * 65536 + u16_le(data, at)
+      at += 2
+    return read_utf16le(data, at, min(units, (pool.end - at) // 2))
+  # First how long it is in UTF-16, and then in bytes.
+  at += 1
+  if get_byte(data, at - 1) >= 128
+    at += 1
+  let size = get_byte(data, at)
+  at += 1
+  if size >= 128
+    size = (size - 128) * 256 + get_byte(data, at)
+    at += 1
+  return read_cstr(data, at, min(size, pool.end - at))
+
+# Some tools take the names out, so the numbers count first: https://developer.android.com/reference/android/R.attr
+fn axml_attribute(data: bytes, pool: AxmlPool, index: int) -> text
+  if index < pool.id_count
+    let id = u32_le(data, pool.ids + index * 4)
+    if id == 16842755
+      return "name"
+    if id == 16843276
+      return "minSdkVersion"
+    if id == 16843376
+      return "targetSdkVersion"
+    if id == 16843291
+      return "versionCode"
+    if id == 16843292
+      return "versionName"
+  return axml_string(data, pool, index)
+
+# The value of the attribute at `at`, which has 20 bytes.
+fn axml_text(data: bytes, pool: AxmlPool, at: int) -> text
+  let raw = u32_le(data, at + 8)
+  let kind = get_byte(data, at + 15)
+  if raw != 4294967295
+    return axml_string(data, pool, raw)
+  if kind == 3
+    return axml_string(data, pool, u32_le(data, at + 16))
+  if kind == 16 or kind == 17
+    return text(i32_le(data, at + 16))
+  if kind == 1
+    return f"@{u32_le(data, at + 16)}"
+  return ""
+
+fn axml_int(data: bytes, pool: AxmlPool, at: int) -> int
+  let kind = get_byte(data, at + 15)
+  if kind == 16 or kind == 17
+    return i32_le(data, at + 16)
+  return int(axml_text(data, pool, at)) else 0
+
+# The start of a tag, which goes from `at` to `end`.
+fn axml_element(data: bytes, pool: AxmlPool, m: AndroidManifest, at: int, end: int) -> bool or mistake
+  let about = at + u16_le(data, at + 2)
+  if about + 20 > end
+    fail "Truncated manifest element"
+  let tag = axml_string(data, pool, u32_le(data, about + 4))
+  let first = about + u16_le(data, about + 8)
+  let size = u16_le(data, about + 10)
+  let count = u16_le(data, about + 12)
+  if count > 0 and (size < 20 or first + count * size > end)
+    fail "Truncated manifest attributes"
+  for i in 0..count
+    let here = first + i * size
+    let name = axml_attribute(data, pool, u32_le(data, here + 4))
+    if tag == "manifest"
+      if name == "package"
+        m.package_name = axml_text(data, pool, here)
+      else if name == "versionName"
+        m.version_name = axml_text(data, pool, here)
+      else if name == "versionCode"
+        m.version_code = axml_int(data, pool, here)
+    else if tag == "uses-sdk"
+      if name == "minSdkVersion"
+        m.min_sdk = axml_int(data, pool, here)
+      else if name == "targetSdkVersion"
+        m.target_sdk = axml_int(data, pool, here)
+    else if name == "name"
+      if tag == "uses-permission"
+        push(m.permissions, axml_text(data, pool, here))
+      else if tag == "activity" or tag == "activity-alias"
+        push(m.activities, axml_text(data, pool, here))
+  return tag == "manifest"
+
+fn decode_axml(data: bytes) -> AndroidManifest or mistake
+  let end = u32_le(data, 4)
+  if length(data) < 8 or u16_le(data, 0) != 3 or end > length(data)
+    fail "Expected Android binary XML"
+  let m = AndroidManifest()
+  let pool = AxmlPool()
+  let found = false
+  let at = u16_le(data, 2)
+  while at < end
+    let kind = u16_le(data, at)
+    let head = u16_le(data, at + 2)
+    let size = u32_le(data, at + 4)
+    if at + 8 > end or head < 8 or size < head or size > end - at
+      fail "Invalid manifest chunk"
+    if kind == 1 and pool.count == 0
+      let count = u32_le(data, at + 8)
+      if head < 28 or count > (size - head) // 4
+        fail "Invalid manifest string pool"
+      pool.count = count
+      pool.offsets = at + head
+      pool.strings = at + u32_le(data, at + 20)
+      pool.end = at + size
+      pool.utf8 = bit_and(u32_le(data, at + 16), 256) != 0
+    else if kind == 384
+      pool.ids = at + head
+      pool.id_count = (size - head) // 4
+    else if kind == 258
+      if try axml_element(data, pool, m, at, at + size)
+        found = true
+    at += size
+  if not found
+    fail "Binary XML has no manifest element"
+  return m
+
+# https://android.googlesource.com/platform/system/core/+/main/rootdir/etc/public.libraries.android.txt
+const ndk_libraries = "libc.so libm.so libdl.so libandroid.so liblog.so libz.so libEGL.so libGLESv1_CM.so libGLESv2.so libGLESv3.so libvulkan.so libOpenSLES.so libOpenMAXAL.so libaaudio.so libmediandk.so libjnigraphics.so libcamera2ndk.so libstdc++.so libnativewindow.so libnativehelper.so libneuralnetworks.so libamidi.so libbinder_ndk.so libicu.so libsync.so"
+
+# https://android.googlesource.com/platform/bionic/+/main/libc/libc.map.txt
+# shortcut: only the functions that programs for Linux often use, add the rest of the map when a missing one slips through.
+const bionic_never = "posix_spawn_file_actions_addclosefrom_np __errno_location gnu_get_libc_version pthread_cancel pthread_setcancelstate pthread_setcanceltype pthread_testcancel secure_getenv __libc_start_main __ctype_b_loc __isoc99_sscanf __printf_chk __xstat getcontext makecontext canonicalize_file_name rawmemchr"
+const bionic_28 = "getrandom getentropy posix_spawn posix_spawnp posix_spawn_file_actions_init posix_spawn_file_actions_destroy posix_spawn_file_actions_addclose posix_spawn_file_actions_adddup2 posix_spawn_file_actions_addopen posix_spawnattr_init posix_spawnattr_destroy posix_spawnattr_setflags posix_spawnattr_setpgroup posix_spawnattr_setsigdefault posix_spawnattr_setsigmask"
+const bionic_30 = "memfd_create statx"
+const bionic_31 = "pidfd_open"
+const bionic_33 = "backtrace backtrace_symbols backtrace_symbols_fd"
+const bionic_34 = "close_range posix_spawn_file_actions_addchdir_np posix_spawn_file_actions_addfchdir_np"
+const bionic_35 = "epoll_pwait2"
+
+# The first Android with each function, and 0 for those that none has.
+fn bionic_levels() -> {text: int}
+  let out: {text: int} = {}
+  for name in split(bionic_never)
+    out[name] = 0
+  for name in split(bionic_28)
+    out[name] = 28
+  for name in split(bionic_30)
+    out[name] = 30
+  for name in split(bionic_31)
+    out[name] = 31
+  for name in split(bionic_33)
+    out[name] = 33
+  for name in split(bionic_34)
+    out[name] = 34
+  for name in split(bionic_35)
+    out[name] = 35
+  return out
+
+fn abi_machine(abi: text) -> int
+  if abi == "arm64-v8a"
+    return 183
+  if abi == "x86_64"
+    return 62
+  if abi == "riscv64"
+    return 243
+  return 0
+
+# `bundled` are the names of the libraries that the app brings for this ABI.
+fn android_elf_findings(e: ElfInfo, abi: text, api: int, bundled: [text]) -> [AuditFinding]
+  let out: [AuditFinding] = []
+  let machine = abi_machine(abi)
+  if e.machine != 0 and machine != 0 and e.machine != machine
+    push(out, AuditFinding(severity="error", abi=abi, message=f"ELF machine {e.machine} doesn't match the ABI"))
+  if e.min_load_align < 4096
+    push(out, AuditFinding(severity="error", abi=abi, message=f"PT_LOAD alignment {e.min_load_align} is below the 4096-byte page size"))
+  else if e.min_load_align < 16384
+    push(out, AuditFinding(severity="warn", abi=abi, message=f"PT_LOAD alignment {e.min_load_align} is below 16384, which Android 15+ needs on devices with 16 KiB pages"))
+  let public = split(ndk_libraries)
+  for name in e.needed
+    if contains(public, name) or contains(bundled, name)
+      continue
+    if starts_with(name, "libc.so.") or starts_with(name, "ld-linux")
+      push(out, AuditFinding(severity="error", abi=abi, message=f"needs {name}, which is glibc and not on Android"))
+    else
+      push(out, AuditFinding(severity="error", abi=abi, message=f"needs {name}, which isn't a public NDK library"))
+  let levels = bionic_levels()
+  for name in e.imports
+    let level = get(levels, name, -1)
+    if level == 0
+      push(out, AuditFinding(severity="error", abi=abi, message=f"imports {name}, which Bionic doesn't have"))
+    else if level > api
+      push(out, AuditFinding(severity="error", abi=abi, message=f"imports {name}, which needs API {level} and this is for API {api}"))
+  return out
+
+# Without a target, it is for Android 8.
+fn audit_android_elf(elf_info: ElfInfo, abi: text, target_api: int) -> [AuditFinding]
+  let api = 26
+  if target_api > 0
+    api = target_api
+  return android_elf_findings(elf_info, abi, api, [])
+
+fn count_dex(data: bytes, entry: ZipEntry, r: AndroidReport) or mistake
+  let dex = try parse_dex(extract_entry(data, entry))
+  r.dex_classes += length(dex.classes)
+  for c in dex.classes
+    r.dex_methods += length(c.methods)
+
+fn inspect_apk(data: bytes, target_api: int) -> AndroidReport or mistake
+  let archive = try parse_zip(data)
+  let entry = find_entry(archive, "AndroidManifest.xml")
+  if not entry
+    fail "APK has no AndroidManifest.xml"
+  let manifest = try decode_axml(extract_entry(data, entry))
+  let api = 26
+  if target_api > 0
+    api = target_api
+  else if manifest.min_sdk > 0
+    api = manifest.min_sdk
+  let r = AndroidReport(manifest=manifest, has_v2_sig=archive.has_apk_v2_sig)
+  if not r.has_v2_sig
+    push(r.findings, AuditFinding(severity="warn", message="no APK signature of version 2"))
+  # Android stops at the first number that is missing.
+  let name = "classes.dex"
+  let n = 1
+  while true
+    let part = find_entry(archive, name)
+    if not part
+      break
+    count_dex(data, part, r) else problem
+      push(r.findings, AuditFinding(severity="error", message=f"{name}: {problem.message}"))
+    n += 1
+    name = f"classes{n}.dex"
+  let bundled: {text: [text]} = {}
+  for item in archive.entries
+    let parts = split(item.name, "/")
+    if length(parts) == 3 and parts[0] == "lib" and ends_with(item.name, ".so")
+      if not contains(bundled, parts[1])
+        bundled[parts[1]] = []
+        push(r.abis, parts[1])
+      push(bundled[parts[1]], parts[2])
+  for item in archive.entries
+    let parts = split(item.name, "/")
+    if length(parts) != 3 or parts[0] != "lib" or not ends_with(item.name, ".so")
+      continue
+    let abi = parts[1]
+    if abi_machine(abi) == 0
+      push(r.findings, AuditFinding(severity="warn", abi=abi, message=f"{parts[2]}: only 64-bit libraries are checked"))
+      continue
+    let library = extract_elf(data, item) else problem
+      push(r.findings, AuditFinding(severity="error", abi=abi, message=f"{parts[2]}: {problem.message}"))
+      continue
+    for finding in android_elf_findings(library, abi, api, bundled[abi])
+      push(r.findings, AuditFinding(severity=finding.severity, abi=abi, message=f"{parts[2]}: {finding.message}"))
+  return r
+
+fn extract_elf(data: bytes, entry: ZipEntry) -> ElfInfo or mistake
+  return try parse_elf64(extract_entry(data, entry))
+
+# The end of every report, also for the other systems.
+fn format_findings(findings: [AuditFinding]) -> text
+  if length(findings) == 0
+    return "\n  findings: none"
+  let out = f"\n  findings: {length(findings)}"
+  for f in findings
+    let where = ""
+    if f.abi != ""
+      where = f" [{f.abi}]"
+    out += f"\n    {f.severity}{where} {f.message}"
+  return out
+
+fn format_android_report(r: AndroidReport) -> text
+  let out = "Android APK"
+  let m = r.manifest
+  if m
+    out += f"\n  package: {m.package_name}\n  version: {m.version_name} ({m.version_code})\n  SDK: min {m.min_sdk}, target {m.target_sdk}"
+    out += f"\n  permissions: {join(m.permissions, ", ")}\n  activities: {join(m.activities, ", ")}"
+  out += f"\n  DEX: {r.dex_classes} classes, {r.dex_methods} methods\n  ABIs: {join(r.abis, ", ")}\n  v2 signature: {r.has_v2_sig}"
+  return out + format_findings(r.findings)

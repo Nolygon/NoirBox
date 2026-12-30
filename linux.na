@@ -1,0 +1,69 @@
+# Whether a program for Linux can run on the usual systems with glibc, and the names of system calls.
+use bytes_io
+use elf
+use android
+
+record LinuxReport elf:ElfInfo findings:[AuditFinding]
+
+# In the order of their numbers, from 0. `-` is a number that is not used.
+# https://github.com/torvalds/linux/blob/master/arch/x86/entry/syscalls/syscall_64.tbl
+const linux_calls_x64 = "read write open close stat fstat lstat poll lseek mmap mprotect munmap brk rt_sigaction rt_sigprocmask rt_sigreturn ioctl pread64 pwrite64 readv writev access pipe select sched_yield mremap msync mincore madvise shmget shmat shmctl dup dup2 pause nanosleep getitimer alarm setitimer getpid sendfile socket connect accept sendto recvfrom sendmsg recvmsg shutdown bind listen getsockname getpeername socketpair setsockopt getsockopt clone fork vfork execve exit wait4 kill uname semget semop semctl shmdt msgget msgsnd msgrcv msgctl fcntl flock fsync fdatasync truncate ftruncate getdents getcwd chdir fchdir rename mkdir rmdir creat link unlink symlink readlink chmod fchmod chown fchown lchown umask gettimeofday getrlimit getrusage sysinfo times ptrace getuid syslog getgid setuid setgid geteuid getegid setpgid getppid getpgrp setsid setreuid setregid getgroups setgroups setresuid getresuid setresgid getresgid getpgid setfsuid setfsgid getsid capget capset rt_sigpending rt_sigtimedwait rt_sigqueueinfo rt_sigsuspend sigaltstack utime mknod uselib personality ustat statfs fstatfs sysfs getpriority setpriority sched_setparam sched_getparam sched_setscheduler sched_getscheduler sched_get_priority_max sched_get_priority_min sched_rr_get_interval mlock munlock mlockall munlockall vhangup modify_ldt pivot_root _sysctl prctl arch_prctl adjtimex setrlimit chroot sync acct settimeofday mount umount2 swapon swapoff reboot sethostname setdomainname iopl ioperm create_module init_module delete_module get_kernel_syms query_module quotactl nfsservctl getpmsg putpmsg afs_syscall tuxcall security gettid readahead setxattr lsetxattr fsetxattr getxattr lgetxattr fgetxattr listxattr llistxattr flistxattr removexattr lremovexattr fremovexattr tkill time futex sched_setaffinity sched_getaffinity set_thread_area io_setup io_destroy io_getevents io_submit io_cancel get_thread_area lookup_dcookie epoll_create epoll_ctl_old epoll_wait_old remap_file_pages getdents64 set_tid_address restart_syscall semtimedop fadvise64 timer_create timer_settime timer_gettime timer_getoverrun timer_delete clock_settime clock_gettime clock_getres clock_nanosleep exit_group epoll_wait epoll_ctl tgkill utimes vserver mbind set_mempolicy get_mempolicy mq_open mq_unlink mq_timedsend mq_timedreceive mq_notify mq_getsetattr kexec_load waitid add_key request_key keyctl ioprio_set ioprio_get inotify_init inotify_add_watch inotify_rm_watch migrate_pages openat mkdirat mknodat fchownat futimesat newfstatat unlinkat renameat linkat symlinkat readlinkat fchmodat faccessat pselect6 ppoll unshare set_robust_list get_robust_list splice tee sync_file_range vmsplice move_pages utimensat epoll_pwait signalfd timerfd_create eventfd fallocate timerfd_settime timerfd_gettime accept4 signalfd4 eventfd2 epoll_create1 dup3 pipe2 inotify_init1 preadv pwritev rt_tgsigqueueinfo perf_event_open recvmmsg fanotify_init fanotify_mark prlimit64 name_to_handle_at open_by_handle_at clock_adjtime syncfs sendmmsg setns getcpu process_vm_readv process_vm_writev kcmp finit_module sched_setattr sched_getattr renameat2 seccomp getrandom memfd_create kexec_file_load bpf execveat userfaultfd membarrier mlock2 copy_file_range preadv2 pwritev2 pkey_mprotect pkey_alloc pkey_free statx io_pgetevents rseq uretprobe uprobe"
+# https://github.com/torvalds/linux/blob/master/scripts/syscall.tbl
+const linux_calls_arm64 = "io_setup io_destroy io_submit io_cancel io_getevents setxattr lsetxattr fsetxattr getxattr lgetxattr fgetxattr listxattr llistxattr flistxattr removexattr lremovexattr fremovexattr getcwd lookup_dcookie eventfd2 epoll_create1 epoll_ctl epoll_pwait dup dup3 fcntl inotify_init1 inotify_add_watch inotify_rm_watch ioctl ioprio_set ioprio_get flock mknodat mkdirat unlinkat symlinkat linkat renameat umount2 mount pivot_root nfsservctl statfs fstatfs truncate ftruncate fallocate faccessat chdir fchdir chroot fchmod fchmodat fchownat fchown openat close vhangup pipe2 quotactl getdents64 lseek read write readv writev pread64 pwrite64 preadv pwritev sendfile pselect6 ppoll signalfd4 vmsplice splice tee readlinkat newfstatat fstat sync fsync fdatasync sync_file_range timerfd_create timerfd_settime timerfd_gettime utimensat acct capget capset personality exit exit_group waitid set_tid_address unshare futex set_robust_list get_robust_list nanosleep getitimer setitimer kexec_load init_module delete_module timer_create timer_gettime timer_getoverrun timer_settime timer_delete clock_settime clock_gettime clock_getres clock_nanosleep syslog ptrace sched_setparam sched_setscheduler sched_getscheduler sched_getparam sched_setaffinity sched_getaffinity sched_yield sched_get_priority_max sched_get_priority_min sched_rr_get_interval restart_syscall kill tkill tgkill sigaltstack rt_sigsuspend rt_sigaction rt_sigprocmask rt_sigpending rt_sigtimedwait rt_sigqueueinfo rt_sigreturn setpriority getpriority reboot setregid setgid setreuid setuid setresuid getresuid setresgid getresgid setfsuid setfsgid times setpgid getpgid getsid setsid getgroups setgroups uname sethostname setdomainname getrlimit setrlimit getrusage umask prctl getcpu gettimeofday settimeofday adjtimex getpid getppid getuid geteuid getgid getegid gettid sysinfo mq_open mq_unlink mq_timedsend mq_timedreceive mq_notify mq_getsetattr msgget msgctl msgrcv msgsnd semget semctl semtimedop semop shmget shmctl shmat shmdt socket socketpair bind listen accept connect getsockname getpeername sendto recvfrom setsockopt getsockopt shutdown sendmsg recvmsg readahead brk munmap mremap add_key request_key keyctl clone execve mmap fadvise64 swapon swapoff mprotect msync mlock munlock mlockall munlockall mincore madvise remap_file_pages mbind get_mempolicy set_mempolicy migrate_pages move_pages rt_tgsigqueueinfo perf_event_open accept4 recvmmsg - - - - - - - - - - - - - - - - wait4 prlimit64 fanotify_init fanotify_mark name_to_handle_at open_by_handle_at clock_adjtime syncfs setns sendmmsg process_vm_readv process_vm_writev kcmp finit_module sched_setattr sched_getattr renameat2 seccomp getrandom memfd_create bpf execveat userfaultfd membarrier mlock2 copy_file_range preadv2 pwritev2 pkey_mprotect pkey_alloc pkey_free statx io_pgetevents rseq kexec_file_load"
+# From 424 on, both have the same numbers.
+const linux_calls_shared = "pidfd_send_signal io_uring_setup io_uring_enter io_uring_register open_tree move_mount fsopen fsconfig fsmount fspick pidfd_open clone3 close_range openat2 pidfd_getfd faccessat2 process_madvise epoll_pwait2 mount_setattr quotactl_fd landlock_create_ruleset landlock_add_rule landlock_restrict_self memfd_secret process_mrelease futex_waitv set_mempolicy_home_node cachestat fchmodat2 map_shadow_stack futex_wake futex_wait futex_requeue statmount listmount lsm_get_self_attr lsm_set_self_attr lsm_list_modules mseal setxattrat getxattrat listxattrat removexattrat open_tree_attr file_getattr file_setattr listns rseq_slice_yield fchroot"
+fn syscall_name(arch: text, nr: int) -> text
+  let names = linux_calls_x64
+  let at = nr
+  if arch == "arm64"
+    names = linux_calls_arm64
+  else if arch != "x86_64"
+    return "unknown"
+  if nr >= 424
+    names = linux_calls_shared
+    at = nr - 424
+  let all = split(names, " ")
+  if at < 0 or at >= length(all) or all[at] == "-"
+    return "unknown"
+  return all[at]
+
+# The program that loads this one, or "" for a library or a static program.
+fn linux_loader(data: bytes, elf: ElfInfo) -> text
+  for s in elf.segments
+    if s.ptype == 3
+      return read_cstr(data, s.offset, s.filesz)
+  return ""
+
+fn inspect_linux_elf(data: bytes) -> LinuxReport or mistake
+  let elf = try parse_elf64(data)
+  let out: [AuditFinding] = []
+  let abi = elf.arch
+  if elf.machine != 62 and elf.machine != 183
+    push(out, AuditFinding(severity="error", abi=abi, message=f"unsupported ELF machine {elf.machine}"))
+  if not elf.is_pie
+    push(out, AuditFinding(severity="warn", abi=abi, message="not position independent, so ASLR can't move it"))
+  if elf.min_load_align < 4096
+    push(out, AuditFinding(severity="error", abi=abi, message=f"PT_LOAD alignment {elf.min_load_align} is below the 4096-byte page size"))
+  else if elf.machine == 183 and elf.min_load_align < 65536
+    push(out, AuditFinding(severity="warn", abi=abi, message=f"PT_LOAD alignment {elf.min_load_align} doesn't load on arm64 kernels with 64 KiB pages"))
+  let loader = linux_loader(data, elf)
+  let plain = contains(elf.needed, "libc.so")
+  # Bionic and musl both call it `libc.so`. The loader or the name of errno tells them apart.
+  let musl = contains(loader, "ld-musl") or plain and contains(elf.imports, "__errno_location")
+  for name in elf.needed
+    if starts_with(name, "libc.musl-") or starts_with(name, "ld-musl-")
+      musl = true
+  let bionic = starts_with(loader, "/system/bin/linker") or contains(elf.needed, "liblog.so") or contains(elf.needed, "libandroid.so") or plain and not musl
+  if bionic
+    push(out, AuditFinding(severity="error", abi=abi, message="built for Android: it needs Bionic's libc.so, and Linux has glibc's libc.so.6 or musl"))
+  else if musl
+    push(out, AuditFinding(severity="warn", abi=abi, message="needs the musl loader ld-musl-*, which systems with glibc don't have by default"))
+  return LinuxReport(elf=elf, findings=out)
+
+fn format_linux_report(r: LinuxReport) -> text
+  let out = "Linux ELF64"
+  let elf = r.elf
+  if elf
+    out += f"\n  arch: {elf.arch}\n  position independent: {elf.is_pie}\n  PT_LOAD alignment: {elf.min_load_align}"
+    out += f"\n  needs: {join(elf.needed, ", ")}\n  imports: {length(elf.imports)}, exports: {length(elf.exports)}"
+  return out + format_findings(r.findings)

@@ -1,0 +1,49 @@
+# Whether a program for Windows can run on a usual 64-bit system, and what it needs next to it.
+use pe
+use android
+
+record WindowsReport pe:PeInfo findings:[AuditFinding]
+
+fn inspect_windows_pe(data: bytes) -> WindowsReport or mistake
+  let pe = try parse_pe(data)
+  let out: [AuditFinding] = []
+  let abi = pe.arch
+  if abi == "unknown"
+    push(out, AuditFinding(severity="error", abi=abi, message=f"unsupported PE machine {pe.machine}"))
+  else if pe.is_pe64 == (abi == "x86")
+    push(out, AuditFinding(severity="error", abi=abi, message="the PE32 or PE64 header doesn't match the machine"))
+  else if not pe.is_pe64
+    push(out, AuditFinding(severity="warn", abi=abi, message="32-bit PE32, which needs WOW64"))
+  # 2 has windows, and 3 is for a console.
+  if pe.subsystem != 2 and pe.subsystem != 3
+    push(out, AuditFinding(severity="error", abi=abi, message=f"subsystem {pe.subsystem} ({pe.subsystem_name}) isn't for desktop programs"))
+  if length(pe.imports) == 0
+    push(out, AuditFinding(severity="warn", abi=abi, message="no imports: a packed file, or one that only has resources"))
+  for item in pe.imports
+    let name = lower(item.dll)
+    if length(item.functions) == 0
+      push(out, AuditFinding(severity="warn", abi=abi, message=f"imports nothing from {item.dll}"))
+    if contains(["ntoskrnl.exe", "hal.dll"], name)
+      push(out, AuditFinding(severity="error", abi=abi, message=f"imports {item.dll}, so it is a driver for the kernel"))
+    else if contains(["ucrtbased.dll", "vcruntime140d.dll", "vcruntime140_1d.dll", "msvcp140d.dll"], name)
+      push(out, AuditFinding(severity="error", abi=abi, message=f"imports {item.dll}, a debug runtime that only comes with Visual Studio"))
+    else if starts_with(name, "vcruntime") or starts_with(name, "msvcp1") or starts_with(name, "msvcr1")
+      push(out, AuditFinding(severity="warn", abi=abi, message=f"imports {item.dll}, which needs the Visual C++ Redistributable"))
+    else if contains(["cygwin1.dll", "msys-2.0.dll", "libstdc++-6.dll", "libgcc_s_seh-1.dll", "libwinpthread-1.dll"], name)
+      push(out, AuditFinding(severity="warn", abi=abi, message=f"imports {item.dll}, which has to come with the program"))
+  return WindowsReport(pe=pe, findings=out)
+
+fn format_windows_report(r: WindowsReport) -> text
+  let out = "Windows PE"
+  let pe = r.pe
+  if pe
+    let functions = 0
+    let names: [text] = []
+    for item in pe.imports
+      functions += length(item.functions)
+      # A DLL can be in the list more than once.
+      if not contains(names, item.dll)
+        push(names, item.dll)
+    out += f"\n  arch: {pe.arch}\n  PE64: {pe.is_pe64}\n  subsystem: {pe.subsystem_name}\n  sections: {join(pe.sections, ", ")}"
+    out += f"\n  imports: {functions} functions from {length(names)} DLLs: {join(names, ", ")}"
+  return out + format_findings(r.findings)

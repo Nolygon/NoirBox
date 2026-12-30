@@ -1,0 +1,137 @@
+use bytes_io
+
+record PeImport dll="" functions:[text]
+record PeInfo machine=0 arch="" subsystem=0 subsystem_name="" is_pe64=false sections:[text] imports:[PeImport]
+
+# Map only file-backed bytes. A section's virtual tail has no data to parse.
+record PeRange rva=0 start=0 size=0
+
+fn pe_range(ranges: [PeRange], rva: int) -> PeRange or mistake
+  for part in ranges
+    let delta = rva - part.rva
+    if delta >= 0 and delta < part.size
+      return PeRange(rva=rva, start=part.start + delta, size=part.size - delta)
+  fail f"Unmapped PE import RVA {rva}"
+
+fn pe_string(data: bytes, ranges: [PeRange], rva: int, skip: int) -> text or mistake
+  let part = try pe_range(ranges, rva)
+  if part.size <= skip
+    fail "Truncated PE import name"
+  let name = read_cstr(data, part.start + skip, part.size - skip)
+  if name == "" or length(name) == part.size - skip
+    fail "Invalid PE import name"
+  return name
+
+fn pe_thunks(data: bytes, ranges: [PeRange], rva: int, width: int) -> [text] or mistake
+  let names: [text] = []
+  let part = try pe_range(ranges, rva)
+  for i in 0..(part.size // width)
+    let at = part.start + i * width
+    let low = u32_le(data, at)
+    let high = 0
+    if width == 8
+      high = u32_le(data, at + 4)
+    if low == 0 and high == 0
+      return names
+    if (width == 4 and low >= 2147483648) or high >= 2147483648
+      push(names, f"#{low % 65536}")
+    else
+      if high != 0 or low == 0
+        fail "Invalid PE import thunk"
+      # A named thunk points at a two-byte hint before the name.
+      push(names, try pe_string(data, ranges, low, 2))
+  fail "Unterminated PE import thunk table"
+
+fn parse_pe(data: bytes) -> PeInfo or mistake
+  if length(data) < 64 or u16_le(data, 0) != 23117
+    fail "Missing DOS header"
+  let pe = u32_le(data, 60)
+  if pe < 64 or pe > length(data) - 24 or u32_le(data, pe) != 17744
+    fail "Invalid PE signature or offset"
+  let info = PeInfo(machine=u16_le(data, pe + 4), arch="unknown")
+  if info.machine == 34404
+    info.arch = "x86_64"
+  else if info.machine == 43620
+    info.arch = "arm64"
+  else if info.machine == 332
+    info.arch = "x86"
+
+  let count = u16_le(data, pe + 6)
+  let optional = pe + 24
+  let size = u16_le(data, pe + 20)
+  let sections = optional + size
+  if size < 70 or sections + 40 * count > length(data)
+    fail "Truncated PE optional header or section table"
+  let magic = u16_le(data, optional)
+  if magic != 267 and magic != 523
+    fail "Unsupported PE optional header"
+  info.is_pe64 = magic == 523
+  info.subsystem = u16_le(data, optional + 68)
+  info.subsystem_name = "Other"
+  if info.subsystem == 2
+    info.subsystem_name = "GUI"
+  else if info.subsystem == 3
+    info.subsystem_name = "Console"
+  else if info.subsystem == 10
+    info.subsystem_name = "EFI"
+
+  let headers = u32_le(data, optional + 60)
+  if headers > length(data)
+    fail "Truncated PE headers"
+  let ranges = [PeRange(size=headers)]
+  for i in 0..count
+    let at = sections + i * 40
+    push(info.sections, read_cstr(data, at, 8))
+    let raw = u32_le(data, at + 16)
+    let start = u32_le(data, at + 20)
+    if raw > 0
+      if start + raw > length(data)
+        fail "Truncated PE section"
+      push(ranges, PeRange(rva=u32_le(data, at + 12), start=start, size=raw))
+
+  let directories = optional + 96
+  let width = 4
+  if info.is_pe64
+    directories = optional + 112
+    width = 8
+  if directories > sections or u32_le(data, directories - 4) < 2
+    return info
+  if directories + 16 > sections
+    fail "Truncated PE import directory entry"
+  let rva = u32_le(data, directories + 8)
+  let amount = u32_le(data, directories + 12)
+  if rva == 0 and amount == 0
+    return info
+  if rva == 0 or amount < 20
+    fail "Invalid PE import directory"
+  let table = try pe_range(ranges, rva)
+  if amount > table.size
+    fail "Truncated PE import directory"
+  for i in 0..(amount // 20)
+    let at = table.start + i * 20
+    let lookup = u32_le(data, at)
+    let dll = u32_le(data, at + 12)
+    if lookup == 0
+      lookup = u32_le(data, at + 16)
+    if lookup == 0 and dll == 0 and u32_le(data, at + 4) == 0 and u32_le(data, at + 8) == 0
+      return info
+    if lookup == 0 or dll == 0
+      fail "Incomplete PE import descriptor"
+    let item = PeImport(dll=try pe_string(data, ranges, dll, 0))
+    item.functions = try pe_thunks(data, ranges, lookup, width)
+    push(info.imports, item)
+  fail "Unterminated PE import directory"
+
+fn test_pe_thunks()
+  let data = bytes(32)
+  let ranges = [PeRange(rva=256, size=32)]
+  put_byte(data, 0, 7)
+  put_byte(data, 7, 128)
+  put_byte(data, 8, 24)
+  put_byte(data, 9, 1)
+  put_byte(data, 26, 65)
+  let wide = try pe_thunks(data, ranges, 256, 8)
+  expect(wide == ["#7", "A"])
+  put_byte(data, 4, 9)
+  let narrow = try pe_thunks(data, ranges, 260, 4)
+  expect(narrow == ["#9", "A"])

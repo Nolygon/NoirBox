@@ -1,0 +1,95 @@
+use bytes_io
+
+record MachoSlice arch="" cputype=0 filetype=0 dylibs:[text] min_os=""
+record MachoInfo is_fat=false slices:[MachoSlice]
+
+fn mach_word(b: bytes, at: int, big: bool) -> int
+  if big
+    return bytes_io.u32_be(b, at)
+  return bytes_io.u32_le(b, at)
+
+fn mach_version(v: int) -> text
+  let major = v // 65536
+  let minor = (v // 256) % 256
+  let patch = v % 256
+  return f"{major}.{minor}.{patch}"
+
+fn mach_slice(b: bytes, start: int, size: int) -> MachoSlice or mistake
+  if start < 0 or size < 32 or start > length(b) - size
+    fail "Truncated Mach-O slice"
+  let magic = bytes_io.u32_le(b, start)
+  let big = magic == 3489328638
+  if not big and magic != 4277009103
+    fail "Expected a 64-bit Mach-O header"
+  let cpu = mach_word(b, start + 4, big)
+  let s = MachoSlice(cputype=cpu, arch="unknown", filetype=mach_word(b, start + 12, big))
+  if cpu == 16777223
+    s.arch = "x86_64"
+  else if cpu == 16777228
+    s.arch = "arm64"
+  let count = mach_word(b, start + 16, big)
+  let span = mach_word(b, start + 20, big)
+  if span > size - 32 or count > span // 8
+    fail "Invalid Mach-O command table"
+  let pos = start + 32
+  let end = pos + span
+  for i in 0..count
+    if end - pos < 8
+      fail "Truncated Mach-O command"
+    let cmd = mach_word(b, pos, big)
+    let n = mach_word(b, pos + 4, big)
+    if n < 8 or n > end - pos
+      fail "Invalid Mach-O command size"
+    if cmd == 12 or cmd == 2147483672
+      if n < 24
+        fail "Truncated dylib command"
+      let off = mach_word(b, pos + 8, big)
+      if off < 24 or off >= n
+        fail "Invalid dylib name offset"
+      let name = bytes_io.read_cstr(b, pos + off, n - off)
+      if length(name) == n - off
+        fail "Unterminated dylib name"
+      push(s.dylibs, name)
+    else if cmd == 50
+      if n < 24 or mach_word(b, pos + 20, big) > (n - 24) // 8
+        fail "Invalid build version command"
+      s.min_os = mach_version(mach_word(b, pos + 12, big))
+    else if cmd == 36 or cmd == 37
+      if n < 16
+        fail "Truncated minimum OS version"
+      if s.min_os == ""
+        s.min_os = mach_version(mach_word(b, pos + 8, big))
+    pos += n
+  if pos != end
+    fail "Inconsistent Mach-O command count"
+  return s
+
+fn parse_macho(data: bytes) -> MachoInfo or mistake
+  let info = MachoInfo(is_fat=bytes_io.u32_be(data, 0) == 3405691582)
+  if not info.is_fat
+    let thin = try mach_slice(data, 0, length(data))
+    push(info.slices, thin)
+    return info
+  let count = bytes_io.u32_be(data, 4)
+  if count == 0 or count > (length(data) - 8) // 20
+    fail "Invalid universal architecture table"
+  for i in 0..count
+    let pos = 8 + 20 * i
+    let off = bytes_io.u32_be(data, pos + 8)
+    let size = bytes_io.u32_be(data, pos + 12)
+    if off < 8 + count * 20
+      fail "Mach-O slice overlaps the architecture table"
+    let part = try mach_slice(data, off, size)
+    push(info.slices, part)
+  return info
+
+fn test_mach_headers()
+  let b = bytes(32)
+  put_byte(b, 0, 254)
+  put_byte(b, 1, 237)
+  put_byte(b, 2, 250)
+  put_byte(b, 3, 207)
+  put_byte(b, 4, 1)
+  put_byte(b, 7, 12)
+  let info = try parse_macho(b)
+  expect(info.slices[0].arch == "arm64")
