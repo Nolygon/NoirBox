@@ -5,6 +5,7 @@
 # library becomes a small piece of machine code that calls `on_import`. Both run on the stack of this program and never call the guest, so
 # the guest can be left at any time by going back to the stack that `enter` noted.
 use bytes_io
+use folders
 use network
 use elf
 use linux
@@ -89,6 +90,7 @@ const its_entry = 112
 const its_env = 120  # the guest's `envp`
 const its_env_block = 128  # owned copy after setenv, distinct from the initial stack
 const its_network = 352
+const its_folders = 360  # the first folder that the guest has open, see folders.na
 const its_stubs = 384
 const its_imports = 1152
 const import_size = 16
@@ -97,7 +99,7 @@ const import_size = 16
 const log_socket = 1048576
 const log_path = "/dev/socket/logdw"
 
-const known_imports = "malloc calloc realloc free memcpy memmove memset strlen arc4random_buf __errno __errno_location write read pread pread64 close clock_gettime exit _exit pthread_attr_init pthread_attr_setstacksize pthread_create __android_log_write socket connect send sendto recv poll getsockopt setsockopt __system_property_get getenv setenv memcmp nanosleep bsearch strerror mkdir mkdirat open open64 openat openat64 stat stat64 fstat fstat64 fstatat fstatat64 unlink unlinkat rmdir getpid uname dlopen mmap munmap mprotect madvise wmemset ANativeWindow_lock ANativeWindow_unlockAndPost access realpath readlink rename renameat AInputQueue_attachLooper AInputQueue_detachLooper AInputQueue_getEvent AInputQueue_finishEvent AInputQueue_preDispatchEvent AMotionEvent_getHistorySize AMotionEvent_getPointerId AInputEvent_getType AMotionEvent_getPointerCount AMotionEvent_getAction AMotionEvent_getEventTime AMotionEvent_getX AMotionEvent_getY chmod ALooper_prepare ALooper_addFd ALooper_removeFd ALooper_pollOnce AConfiguration_new AConfiguration_fromAssetManager AConfiguration_getDensity AConfiguration_getUiModeNight AConfiguration_getLanguage AConfiguration_getCountry ANativeWindow_getWidth ANativeWindow_getHeight ANativeWindow_setBuffersGeometry AConfiguration_delete"
+const known_imports = "malloc calloc realloc free memcpy memmove memset strlen arc4random_buf __errno __errno_location write read pread pread64 close clock_gettime exit _exit pthread_attr_init pthread_attr_setstacksize pthread_create __android_log_write socket connect send sendto recv poll getsockopt setsockopt __system_property_get getenv setenv memcmp nanosleep bsearch strerror mkdir mkdirat open open64 openat openat64 stat stat64 fstat fstat64 fstatat fstatat64 unlink unlinkat remove rmdir getpid uname dlopen mmap munmap mprotect madvise wmemset ANativeWindow_lock ANativeWindow_unlockAndPost access realpath readlink rename renameat AInputQueue_attachLooper AInputQueue_detachLooper AInputQueue_getEvent AInputQueue_finishEvent AInputQueue_preDispatchEvent AMotionEvent_getHistorySize AMotionEvent_getPointerId AInputEvent_getType AMotionEvent_getPointerCount AMotionEvent_getAction AMotionEvent_getEventTime AMotionEvent_getX AMotionEvent_getY chmod ALooper_prepare ALooper_addFd ALooper_removeFd ALooper_pollOnce AConfiguration_new AConfiguration_fromAssetManager AConfiguration_getDensity AConfiguration_getUiModeNight AConfiguration_getLanguage AConfiguration_getCountry ANativeWindow_getWidth ANativeWindow_getHeight ANativeWindow_setBuffersGeometry AConfiguration_delete"
 
 # What the guest sees of the environment of the host. Not all of it, which can have secrets.
 const guest_variables = "HOME TMPDIR PATH LANG USER TEMP TMP"
@@ -334,6 +336,10 @@ fn linux_call(state: int, number: int, a: int, b: int, c: int, d: int) -> int
     return poll_network(state, a, b, low_half(c))
   if network_file(file) and (number == 0 or number == 1 or number == 3 or number == 42 or number == 44 or number == 45)
     return socket_io(state, number, file, b, c, low_half(d))
+  if folder_file(file) and (number == 0 or number == 3 or number == 5 or number == 217)
+    return folder_call(state, number, file, b, c)
+  if number == 217
+    return -20
   if number == 0
     let got = c_read(file, b, clamp(c, 0, 1073741824))
     if got < 0
@@ -404,6 +410,13 @@ fn linux_call(state: int, number: int, a: int, b: int, c: int, d: int) -> int
     if number == 84
       return file_call(263, -100, a, 512, 0)
     return file_call(263, -100, a, 0, 0)
+  if number == 257 and b != 0
+    let path = text_from(b, "")
+    if (file == -100 or starts_with(path, "/")) and is_directory(path)
+      return open_folder(state, path, c)
+    # O_DIRECTORY
+    if bit_and(c, 65536) != 0 and path_kind(wide(path)) != -1
+      return -20
   if number == 257 or number == 258 or number == 262 or number == 263 or number == 269
     return file_call(number, file, b, c, d)
   if number == 264
@@ -1065,7 +1078,7 @@ fn bionic_call(state: int, name: text, v: bytes) -> int
   if name == "strerror"
     return c_error_text(low_half(a))
   if name == "open" or name == "open64"
-    return with_errno(state, file_call(257, -100, a, b, c))
+    return with_errno(state, linux_call(state, 257, -100, a, b, c))
   if name == "openat" or name == "openat64"
     return with_errno(state, linux_call(state, 257, a, b, c, d))
   if name == "mkdir"
@@ -1078,6 +1091,10 @@ fn bionic_call(state: int, name: text, v: bytes) -> int
     return with_errno(state, linux_call(state, 5, a, b, 0, 0))
   if name == "fstatat" or name == "fstatat64"
     return with_errno(state, linux_call(state, 262, a, b, c, d))
+  if name == "remove"
+    if a != 0 and is_directory(text_from(a, ""))
+      return with_errno(state, linux_call(state, 84, a, 0, 0, 0))
+    return with_errno(state, linux_call(state, 87, a, 0, 0, 0))
   if name == "unlink"
     return with_errno(state, linux_call(state, 87, a, 0, 0, 0))
   if name == "rmdir"
@@ -1541,6 +1558,7 @@ fn run_in(data: bytes, info: ElfInfo, span: Span, argv: [text], folder: text, en
   call_once(state, state, 1, 8, state + its_stubs)
   remove_handler(handler)
   end_network(state)
+  end_folders(state)
   close_phone_pipes(state)
   if load_at(state + its_window) != 0
     drop_window(load_at(state + its_window))

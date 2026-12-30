@@ -838,6 +838,63 @@ fn test_guest_files()
   expect(bionic_call(state, "rmdir", v) == 0)
   free_pages(state, 0, 32768)
 
+fn test_guest_folders()
+  if platform() != "windows"
+    return
+  let state = take_pages(0, 65536, 12288, 4)
+  let heap = new_heap(0, 0, 0)
+  store_at(state + its_heap, heap)
+  let folder = f"noirbox-folders-{own_number()}"
+  try create_folder(folder + "/một")
+  try write_file(folder + "/a.txt", "abc")
+  let path = state + 1024
+  let out = state + 4096
+  place(path, folder + "/")
+  let fd = linux_call(state, 257, -100, path, 65536, 0)
+  expect(folder_file(fd))
+  let other = linux_call(state, 257, -100, path, 0, 0)
+  expect(folder_file(other) and other != fd)
+  expect(linux_call(state, 257, -100, path, 1, 0) == -21)
+  expect(linux_call(state, 0, fd, out, 10, 0) == -21)
+  expect(linux_call(state, 5, fd, out, 0, 0) == 0)
+  expect(bit_and(load_at(out + 24), 61440) == 16384)
+  # Too little room for one name, and then for all of them in several calls.
+  expect(linux_call(state, 217, fd, out, 20, 0) == -22)
+  let names: {text: int} = {}
+  while true
+    let size = linux_call(state, 217, fd, out, 40, 0)
+    if size <= 0
+      expect(size == 0)
+      break
+    let at = 0
+    while at < size
+      names[text_from(out + at + 19, "")] = bit_and(shift_right(load_at(out + at + 16), 16), 255)
+      at += bit_and(load_at(out + at + 16), 65535)
+  expect(length(names) == 4 and names["."] == 4 and names[".."] == 4)
+  expect(names["một"] == 4 and names["a.txt"] == 8)
+  expect(linux_call(state, 3, fd, 0, 0, 0) == 0)
+  expect(linux_call(state, 217, fd, out, 40, 0) == -9)
+  # A file is no folder.
+  place(path, folder + "/a.txt")
+  expect(linux_call(state, 257, -100, path, 65536, 0) == -20)
+  let file = linux_call(state, 257, -100, path, 0, 0)
+  expect(file >= 0 and not folder_file(file))
+  expect(linux_call(state, 217, file, out, 40, 0) == -20)
+  expect(linux_call(state, 3, file, 0, 0, 0) == 0)
+  place(path, folder + "/none")
+  expect(linux_call(state, 257, -100, path, 65536, 0) == -2)
+  end_folders(state)
+  expect(load_at(state + its_folders) == 0)
+  # `remove` takes files and empty folders.
+  let v = bytes(48)
+  put_whole(v, 0, path)
+  for name in ["/a.txt", "/một", ""]
+    place(path, folder + name)
+    expect(bionic_call(state, "remove", v) == 0)
+    expect(bionic_call(state, "remove", v) == -1 and load_at(state + its_errno) == 2)
+  end_heap(heap)
+  free_pages(state, 0, 32768)
+
 fn test_bsearch()
   if platform() != "windows"
     return
