@@ -2,13 +2,13 @@
 
 A multi-platform compatibility runtime and toolkit written in Noira, in the spirit of Wine and Tinydroid. It is **not** a virtual machine or a container: it reads programs for other platforms and, over time, runs them on the host by providing what they expect from their system.
 
-Version 0.0.6 runs x86-64 Noira programs for Linux and Android on Windows, including interactive Lorizon Browser tabs and settings. Their machine code runs inside the `noirbox` process. It also audits binaries and apps, and runs the int-only methods of Android DEX files.
+Version 0.0.7 runs x86-64 Noira programs for Linux and Android on Windows, including live HTTPS browsing in Lorizon Browser. Their machine code runs inside the `noirbox` process. It also audits binaries and apps, and runs the int-only methods of Android DEX files.
 
 **This is no sandbox.** A program that you run can do whatever you can on your system, so only run what you trust.
 
 ## Architecture
 
-| Layer | What it does | In 0.0.6 |
+| Layer | What it does | In 0.0.7 |
 |---|---|---|
 | Host Shell | the `noirbox` command on your system | yes |
 | Execution Engines | run guest code | native x86-64 on Windows, Dalvik interpreter for int methods |
@@ -19,7 +19,7 @@ Version 0.0.6 runs x86-64 Noira programs for Linux and Android on Windows, inclu
 
 1. Done in v0.0.1: binary and APK auditor, DEX virtual machine
 2. Done in v0.0.2: native runner for x86-64 Linux and Android ELF programs on Windows
-3. Lorizon Browser has a window in v0.0.5 and mouse and keyboard input in v0.0.6. Network sockets are next.
+3. Lorizon Browser has a window in v0.0.5 and mouse and keyboard input in v0.0.6. Version 0.0.7 adds outbound TCP, connected UDP, socket polling and positional file reads. Android apps can read the first Windows IPv4 DNS server through `net.dns1`.
 4. ARM64 ↔ x86-64 translator
 5. Android: AOSP framework and GLES
 6. Windows PE and Apple Mach-O programs
@@ -80,9 +80,9 @@ Noira apps can resolve `android_app` from their own `libmain.so`.
 
 - Programs from other compilers than Noira, and static programs with a C library. They ask Linux in ways that `run` doesn't look for.
 - Threads: `pthread_create` runs the new thread to its end before it gives back.
-- File operations relative to a directory descriptor, starting programs, and any socket except the log of Android. A missing system call returns `ENOSYS` and is named on stderr.
+- File operations relative to a directory descriptor, starting programs, and listening sockets. A missing system call returns `ENOSYS` and is named on stderr.
 - Mouse input emulates one finger. Use a drag instead of the scroll wheel. Keyboard text and editing keys use the Noira Android keyboard channel. Clipboard sync, multitouch and the on-screen keyboard are unavailable.
-- The looper supports the activity pipe, touch queue and keyboard channel. External websites still require networking. General polling, dynamic libraries and symlink resolution are unavailable.
+- The looper supports the activity pipe, touch queue and keyboard channel. Polling mixed files and sockets, dynamic libraries and symlink resolution are unavailable.
 
 ## License
 

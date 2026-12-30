@@ -5,6 +5,7 @@
 # library becomes a small piece of machine code that calls `on_import`. Both run on the stack of this program and never call the guest, so
 # the guest can be left at any time by going back to the stack that `enter` noted.
 use bytes_io
+use network
 use elf
 use linux
 use zip
@@ -45,6 +46,7 @@ library "msvcrt.dll"
   fn text_size(at: int) -> int = "strlen"
   fn set_mode(file: int32, mode: int32) -> int32 = "_setmode"
   fn c_open(path: bytes, how: int32, rights: int32) -> int32 = "_wopen"
+  fn c_seek(file: int32, offset: int, origin: int32) -> int = "_lseeki64"
   fn c_read(file: int32, into: int, size: int32) -> int32 = "_read"
   fn c_write(file: int32, from: int, size: int32) -> int32 = "_write"
   fn c_close(file: int32) -> int32 = "_close"
@@ -82,15 +84,16 @@ const its_first_value = 104
 const its_entry = 112
 const its_env = 120  # the guest's `envp`
 const its_env_block = 128  # owned copy after setenv, distinct from the initial stack
+const its_network = 352
 const its_stubs = 384
 const its_imports = 1152
 const import_size = 16
 
-# The one socket there is: the log of Android. No file of Windows' C library gets such a high number.
+# The Android log uses a separate descriptor. No file of Windows' C library gets such a high number.
 const log_socket = 1048576
 const log_path = "/dev/socket/logdw"
 
-const known_imports = "malloc calloc realloc free memcpy memmove memset strlen arc4random_buf __errno __errno_location write read close clock_gettime exit _exit pthread_attr_init pthread_attr_setstacksize pthread_create __android_log_write socket connect send sendto __system_property_get getenv setenv memcmp nanosleep bsearch strerror mkdir mkdirat open open64 openat openat64 stat stat64 fstat fstat64 fstatat fstatat64 unlink unlinkat rmdir getpid uname dlopen mmap munmap mprotect madvise wmemset ANativeWindow_lock ANativeWindow_unlockAndPost access realpath readlink rename renameat AInputQueue_attachLooper AInputQueue_detachLooper AInputQueue_getEvent AInputQueue_finishEvent AInputQueue_preDispatchEvent AMotionEvent_getHistorySize AMotionEvent_getPointerId AInputEvent_getType AMotionEvent_getPointerCount AMotionEvent_getAction AMotionEvent_getEventTime AMotionEvent_getX AMotionEvent_getY chmod ALooper_prepare ALooper_addFd ALooper_removeFd ALooper_pollOnce AConfiguration_new AConfiguration_fromAssetManager AConfiguration_getDensity AConfiguration_getUiModeNight AConfiguration_getLanguage AConfiguration_getCountry ANativeWindow_getWidth ANativeWindow_getHeight ANativeWindow_setBuffersGeometry AConfiguration_delete"
+const known_imports = "malloc calloc realloc free memcpy memmove memset strlen arc4random_buf __errno __errno_location write read pread pread64 close clock_gettime exit _exit pthread_attr_init pthread_attr_setstacksize pthread_create __android_log_write socket connect send sendto recv poll getsockopt setsockopt __system_property_get getenv setenv memcmp nanosleep bsearch strerror mkdir mkdirat open open64 openat openat64 stat stat64 fstat fstat64 fstatat fstatat64 unlink unlinkat rmdir getpid uname dlopen mmap munmap mprotect madvise wmemset ANativeWindow_lock ANativeWindow_unlockAndPost access realpath readlink rename renameat AInputQueue_attachLooper AInputQueue_detachLooper AInputQueue_getEvent AInputQueue_finishEvent AInputQueue_preDispatchEvent AMotionEvent_getHistorySize AMotionEvent_getPointerId AInputEvent_getType AMotionEvent_getPointerCount AMotionEvent_getAction AMotionEvent_getEventTime AMotionEvent_getX AMotionEvent_getY chmod ALooper_prepare ALooper_addFd ALooper_removeFd ALooper_pollOnce AConfiguration_new AConfiguration_fromAssetManager AConfiguration_getDensity AConfiguration_getUiModeNight AConfiguration_getLanguage AConfiguration_getCountry ANativeWindow_getWidth ANativeWindow_getHeight ANativeWindow_setBuffersGeometry AConfiguration_delete"
 
 # What the guest sees of the environment of the host. Not all of it, which can have secrets.
 const guest_variables = "HOME TMPDIR PATH LANG USER TEMP TMP"
@@ -308,6 +311,25 @@ fn linux_write(file: int, from: int, size: int) -> int
 # Gives back what Linux would: a mistake is a number from -4095 to -1.
 fn linux_call(state: int, number: int, a: int, b: int, c: int, d: int) -> int
   let file = low_half(a)
+  if number == 17
+    if file < 0 or file >= 8192
+      return -9
+    if d < 0
+      return -22
+    # Guest calls run serially. Restore the cursor even on a short or failed read.
+    let before = c_seek(file, 0, 1)
+    if before < 0 or c_seek(file, d, 0) < 0
+      return failed()
+    let got = c_read(file, b, clamp(c, 0, 1073741824))
+    if got < 0
+      got = failed()
+    if c_seek(file, before, 0) < 0 and got >= 0
+      return failed()
+    return got
+  if number == 7
+    return poll_network(state, a, b, low_half(c))
+  if network_file(file) and (number == 0 or number == 1 or number == 3 or number == 42 or number == 44 or number == 45)
+    return socket_io(state, number, file, b, c, low_half(d))
   if number == 0
     let got = c_read(file, b, clamp(c, 0, 1073741824))
     if got < 0
@@ -350,9 +372,9 @@ fn linux_call(state: int, number: int, a: int, b: int, c: int, d: int) -> int
     # The first thread of a program has the number of the program.
     return own_number()
   if number == 41
-    if low_half(a) != 1
-      return -97
-    return log_socket
+    if low_half(a) == 1
+      return log_socket
+    return new_socket(state, low_half(a), low_half(b), low_half(c))
   if number == 42
     if file == log_socket and text_from(b + 2, "") == log_path
       return 0
@@ -1038,6 +1060,18 @@ fn bionic_call(state: int, name: text, v: bytes) -> int
     return with_errno(state, linux_call(state, 263, a, b, c, 0))
   if name == "read"
     return with_errno(state, linux_call(state, 0, a, b, c, 0))
+  if name == "pread" or name == "pread64"
+    return with_errno(state, linux_call(state, 17, a, b, c, d))
+  if name == "poll"
+    return with_errno(state, poll_network(state, a, b, low_half(c)))
+  if name == "setsockopt" or name == "getsockopt"
+    return with_errno(state, socket_option(state, low_half(a), low_half(b), low_half(c), d, u64_le(v, 32), name == "setsockopt"))
+  if name == "recv"
+    return with_errno(state, socket_io(state, 45, low_half(a), b, c, low_half(d)))
+  if (name == "send" or name == "sendto") and low_half(a) != log_socket
+    if name == "sendto" and u64_le(v, 32) != 0
+      return with_errno(state, -95)
+    return with_errno(state, socket_io(state, 44, low_half(a), b, c, low_half(d)))
   if name == "write" or name == "send" or name == "sendto"
     return with_errno(state, linux_call(state, 1, a, b, c, 0))
   if name == "close"
@@ -1065,8 +1099,9 @@ fn bionic_call(state: int, name: text, v: bytes) -> int
     say(1, text_from(c, ""))
     return 1
   if name == "__system_property_get"
-    # No property is set, which is an empty text.
     fill_memory(b, 1, 0)
+    if text_from(a, "") == "net.dns1"
+      return android_dns(b)
     return 0
   say(2, f"noirbox: the program called {name}, which isn't there yet")
   finish(state, 127)
@@ -1479,6 +1514,7 @@ fn run_in(data: bytes, info: ElfInfo, span: Span, argv: [text], folder: text, en
     fail "Windows doesn't tell this program about faults"
   call_once(state, state, 1, 8, state + its_stubs)
   remove_handler(handler)
+  end_network(state)
   close_phone_pipes(state)
   if load_at(state + its_window) != 0
     drop_window(load_at(state + its_window))
