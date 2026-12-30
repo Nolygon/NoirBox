@@ -47,7 +47,12 @@ library "msvcrt.dll"
   fn c_close(file: int32) -> int32 = "_close"
   fn c_pipe(files: int, size: int32, mode: int32) -> int32 = "_pipe"
   fn c_about(file: int32, out: bytes) -> int32 = "_fstat64"
+  fn c_path_info(path: bytes, out: bytes) -> int32 = "_wstat64"
+  fn c_mkdir(path: bytes) -> int32 = "_wmkdir"
+  fn c_unlink(path: bytes) -> int32 = "_wunlink"
+  fn c_rmdir(path: bytes) -> int32 = "_wrmdir"
   fn c_mistake() -> int = "_errno"
+  fn c_error_text(code: int32) -> int = "strerror"
 
 library "bcrypt.dll"
   fn random_bytes(kind: int, out: int, size: int32, how: int32) -> int32 = "BCryptGenRandom"
@@ -69,6 +74,7 @@ const its_guest_stack = 96
 const its_first_value = 104
 const its_entry = 112
 const its_env = 120  # the guest's `envp`
+const its_env_block = 128  # owned copy after setenv, distinct from the initial stack
 const its_stubs = 256
 const its_imports = 1024
 const import_size = 16
@@ -77,7 +83,7 @@ const import_size = 16
 const log_socket = 1048576
 const log_path = "/dev/socket/logdw"
 
-const known_imports = "malloc calloc realloc free memcpy memmove memset strlen arc4random_buf __errno __errno_location write read close clock_gettime exit _exit pthread_attr_init pthread_attr_setstacksize pthread_create __android_log_write socket connect send sendto __system_property_get getenv memcmp nanosleep bsearch"
+const known_imports = "malloc calloc realloc free memcpy memmove memset strlen arc4random_buf __errno __errno_location write read close clock_gettime exit _exit pthread_attr_init pthread_attr_setstacksize pthread_create __android_log_write socket connect send sendto __system_property_get getenv setenv memcmp nanosleep bsearch strerror mkdir mkdirat open open64 openat openat64 stat stat64 fstat fstat64 fstatat fstatat64 unlink unlinkat rmdir"
 
 # What the guest sees of the environment of the host. Not all of it, which can have secrets.
 const guest_variables = "HOME TMPDIR PATH LANG USER TEMP TMP"
@@ -226,12 +232,10 @@ fn linux_open(folder: int, path: text, how: int, rights: int) -> int
     return failed()
   return file
 
-fn linux_about(file: int, out: int) -> int
-  let from = bytes(56)
-  if c_about(file, from) != 0
-    return failed()
+# Windows _stat64 to Linux x86-64 struct stat, also used by Bionic.
+fn file_info(from: bytes, out: int) -> int
   let to = bytes(144)
-  put_int32(to, 16, 1)
+  put_int32(to, 16, u16_le(from, 8))
   put_int32(to, 24, u16_le(from, 6))
   put_whole(to, 48, u64_le(from, 24))
   put_int32(to, 56, 4096)
@@ -239,6 +243,35 @@ fn linux_about(file: int, out: int) -> int
   put_whole(to, 88, u64_le(from, 40))
   put_whole(to, 104, u64_le(from, 48))
   copy_to(out, to, 144)
+  return 0
+
+fn file_call(number: int, folder: int, at: int, value: int, flags: int) -> int
+  if at == 0
+    return -14
+  let path = text_from(at, "")
+  if number == 257
+    return linux_open(folder, path, value, flags)
+  if folder != -100 and not starts_with(path, "/")
+    return -9
+  let name = wide(path)
+  if number == 262
+    if low_half(flags) != 0
+      return -22
+    let info = bytes(56)
+    if c_path_info(name, info) != 0
+      return failed()
+    return file_info(info, value)
+  let result = 0
+  if number == 258
+    result = c_mkdir(name)
+  else if number == 263 and low_half(value) == 512
+    result = c_rmdir(name)
+  else if number == 263 and low_half(value) == 0
+    result = c_unlink(name)
+  else
+    return -22
+  if result != 0
+    return failed()
   return 0
 
 # What an app sends to the log: 11 bytes with the log, the thread and the time, how bad it is, then who says it and what, each with a 0.
@@ -275,8 +308,13 @@ fn linux_call(state: int, number: int, a: int, b: int, c: int, d: int) -> int
     if file != log_socket and c_close(file) != 0
       return failed()
     return 0
+  if number == 4
+    return file_call(262, -100, a, b, 0)
   if number == 5
-    return linux_about(file, b)
+    let info = bytes(56)
+    if c_about(file, info) != 0
+      return failed()
+    return file_info(info, b)
   if number == 9
     return linux_map(state, b, c, d)
   if number == 10
@@ -316,8 +354,14 @@ fn linux_call(state: int, number: int, a: int, b: int, c: int, d: int) -> int
   if number == 228
     linux_time(low_half(a), b)
     return 0
-  if number == 257
-    return linux_open(file, text_from(b, ""), c, d)
+  if number == 83
+    return file_call(258, -100, a, b, 0)
+  if number == 84 or number == 87
+    if number == 84
+      return file_call(263, -100, a, 512, 0)
+    return file_call(263, -100, a, 0, 0)
+  if number == 257 or number == 258 or number == 262 or number == 263
+    return file_call(number, file, b, c, d)
   if number == 293
     if c_pipe(a, 65536, 32768 + 128) != 0
       return failed()
@@ -352,6 +396,36 @@ fn guest_getenv(state: int, at: int) -> int
     if starts_with(text_from(entry, ""), name + "=")
       return entry + length(name) + 1
     list += 8
+  return 0
+
+fn guest_setenv(state: int, key: int, value: int, overwrite: int) -> int
+  if key == 0 or value == 0
+    return -22
+  let name = text_from(key, "")
+  if name == "" or contains(name, "=")
+    return -22
+  let env: [text] = []
+  let list = load_at(state + its_env)
+  while list != 0 and load_at(list) != 0
+    let entry = text_from(load_at(list), "")
+    if starts_with(entry, name + "=")
+      if low_half(overwrite) == 0
+        return 0
+    else
+      push(env, entry)
+    list += 8
+  push(env, name + "=" + text_from(value, ""))
+  let heap = load_at(state + its_heap)
+  let size = length(first_stack([], env, 0))
+  let block = heap_take(heap, 0, size)
+  if block == 0
+    return -12
+  copy_to(block, first_stack([], env, block + size), size)
+  let old = load_at(state + its_env_block)
+  store_at(state + its_env_block, block)
+  store_at(state + its_env, block + 16)
+  if old != 0
+    heap_free(heap, 0, old)
   return 0
 
 fn compare_memory(a: int, b: int, size: int) -> int
@@ -416,6 +490,8 @@ fn bionic_call(state: int, name: text, v: bytes) -> int
     return compare_memory(a, b, c)
   if name == "getenv"
     return guest_getenv(state, a)
+  if name == "setenv"
+    return with_errno(state, guest_setenv(state, a, b, c))
   if name == "nanosleep"
     return with_errno(state, guest_sleep(a))
   if name == "arc4random_buf"
@@ -433,6 +509,28 @@ fn bionic_call(state: int, name: text, v: bytes) -> int
     return 0
   if name == "__errno" or name == "__errno_location"
     return state + its_errno
+  if name == "strerror"
+    return c_error_text(low_half(a))
+  if name == "open" or name == "open64"
+    return with_errno(state, file_call(257, -100, a, b, c))
+  if name == "openat" or name == "openat64"
+    return with_errno(state, linux_call(state, 257, a, b, c, d))
+  if name == "mkdir"
+    return with_errno(state, linux_call(state, 83, a, b, 0, 0))
+  if name == "mkdirat"
+    return with_errno(state, linux_call(state, 258, a, b, c, 0))
+  if name == "stat" or name == "stat64"
+    return with_errno(state, linux_call(state, 4, a, b, 0, 0))
+  if name == "fstat" or name == "fstat64"
+    return with_errno(state, linux_call(state, 5, a, b, 0, 0))
+  if name == "fstatat" or name == "fstatat64"
+    return with_errno(state, linux_call(state, 262, a, b, c, d))
+  if name == "unlink"
+    return with_errno(state, linux_call(state, 87, a, 0, 0, 0))
+  if name == "rmdir"
+    return with_errno(state, linux_call(state, 84, a, 0, 0, 0))
+  if name == "unlinkat"
+    return with_errno(state, linux_call(state, 263, a, b, c, 0))
   if name == "read"
     return with_errno(state, linux_call(state, 0, a, b, c, 0))
   if name == "write" or name == "send" or name == "sendto"
@@ -793,6 +891,13 @@ fn run_in(data: bytes, info: ElfInfo, span: Span, argv: [text], folder: text, en
     put_byte(machine, its_stubs + i, b)
   let imports: {text: int} = {}
   for i, name in info.imports
+    # Noice imports this from the very libmain.so that Noira built for the app.
+    if folder != "" and name == "android_app"
+      let value = try export_at(data, info, name)
+      if value < span.from or value >= span.from + span.size
+        fail "android_app is outside the program"
+      imports[name] = base + (value - span.from)
+      continue
     # mov r11, the address of its name; jmp common
     let own: [int] = []
     let name_at = heap_take(heap, 8, length(name) + 1)

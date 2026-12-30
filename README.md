@@ -2,13 +2,13 @@
 
 A multi-platform compatibility runtime and toolkit written in Noira, in the spirit of Wine and Tinydroid. It is **not** a virtual machine or a container: it reads programs for other platforms and, over time, runs them on the host by providing what they expect from their system.
 
-Version 0.0.3 runs x86-64 programs for Linux and apps for Android on Windows, when Noira built them and they need no window: their machine code runs as it is, inside the `noirbox` process. It also audits binaries and apps, and runs the int-only methods of Android DEX files.
+Version 0.0.4 runs x86-64 programs for Linux and apps for Android on Windows, when Noira built them and they need no window. Their machine code runs inside the `noirbox` process. It also audits binaries and apps, and runs the int-only methods of Android DEX files.
 
 **This is no sandbox.** A program that you run can do whatever you can on your system, so only run what you trust.
 
 ## Architecture
 
-| Layer | What it does | In 0.0.3 |
+| Layer | What it does | In 0.0.4 |
 |---|---|---|
 | Host Shell | the `noirbox` command on your system | yes |
 | Execution Engines | run guest code | native x86-64 on Windows, Dalvik interpreter for int methods |
@@ -58,13 +58,16 @@ A program or app sees `HOME`, `TMPDIR`, `PATH`, `LANG`, `USER`, `TEMP` and `TMP`
 
 Version 0.0.3 adds `getenv`, `memcmp`, `nanosleep` and `bsearch`.
 
+Version 0.0.4 adds guest-only `setenv`, C runtime error messages through `strerror`, and basic file operations for Android. Apps can use `open`, `mkdir`, `stat`, `fstat`, `unlink`, `rmdir` and their applicable `*at` forms. Relative paths require `AT_FDCWD`. Only zero flags work for `fstatat`. Windows supplies the permissions and timestamps. Linux programs can also create and remove directories, check paths and delete files.
+
+Noira apps can resolve `android_app` from their own `libmain.so`. The tested NorizonBrowser APK reaches `ALooper_prepare` and exits with code 127 before drawing a window.
+
 ## What `run` can't do yet
 
 - Programs from other compilers than Noira, and static programs with a C library. They ask Linux in ways that `run` doesn't look for.
 - Threads: `pthread_create` runs the new thread to its end before it gives back.
-- Files beyond opening, reading and writing them, starting programs, and any socket except the log of Android. A system call that isn't there gives `ENOSYS` and is named on stderr.
-- A method can't call a method of another DEX file.
-- Of the functions NorizonBrowser needs, windows, events, files, sockets, `poll` and `dlopen` are still missing.
+- File operations relative to a directory descriptor, starting programs, and any socket except the log of Android. A missing system call returns `ENOSYS` and is named on stderr.
+- NorizonBrowser still needs windows, events, sockets, `poll` and `dlopen`.
 
 ## License
 
