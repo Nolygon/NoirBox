@@ -99,7 +99,7 @@ const import_size = 16
 const log_socket = 1048576
 const log_path = "/dev/socket/logdw"
 
-const known_imports = "malloc calloc realloc free memcpy memmove memset strlen arc4random_buf __errno __errno_location write read pread pread64 close clock_gettime exit _exit pthread_attr_init pthread_attr_setstacksize pthread_create __android_log_write socket connect send sendto recv poll getsockopt setsockopt __system_property_get getenv setenv memcmp nanosleep bsearch strerror mkdir mkdirat open open64 openat openat64 stat stat64 fstat fstat64 fstatat fstatat64 unlink unlinkat remove rmdir getpid uname dlopen mmap munmap mprotect madvise wmemset ANativeWindow_lock ANativeWindow_unlockAndPost access realpath readlink rename renameat AInputQueue_attachLooper AInputQueue_detachLooper AInputQueue_getEvent AInputQueue_finishEvent AInputQueue_preDispatchEvent AMotionEvent_getHistorySize AMotionEvent_getPointerId AInputEvent_getType AMotionEvent_getPointerCount AMotionEvent_getAction AMotionEvent_getEventTime AMotionEvent_getX AMotionEvent_getY chmod ALooper_prepare ALooper_addFd ALooper_removeFd ALooper_pollOnce AConfiguration_new AConfiguration_fromAssetManager AConfiguration_getDensity AConfiguration_getUiModeNight AConfiguration_getLanguage AConfiguration_getCountry ANativeWindow_getWidth ANativeWindow_getHeight ANativeWindow_setBuffersGeometry AConfiguration_delete"
+const known_imports = "malloc socketpair calloc realloc free memcpy memmove memset strlen arc4random_buf __errno __errno_location write read pread pread64 close clock_gettime exit _exit pthread_attr_init pthread_attr_setstacksize pthread_create __android_log_write socket connect send sendto recv poll getsockopt setsockopt __system_property_get getenv setenv memcmp nanosleep bsearch strerror mkdir mkdirat open open64 openat openat64 stat stat64 fstat fstat64 fstatat fstatat64 unlink unlinkat remove rmdir getpid uname dlopen mmap munmap mprotect madvise wmemset ANativeWindow_lock ANativeWindow_unlockAndPost access realpath readlink rename renameat AInputQueue_attachLooper AInputQueue_detachLooper AInputQueue_getEvent AInputQueue_finishEvent AInputQueue_preDispatchEvent AMotionEvent_getHistorySize AMotionEvent_getPointerId AInputEvent_getType AMotionEvent_getPointerCount AMotionEvent_getAction AMotionEvent_getEventTime AMotionEvent_getX AMotionEvent_getY chmod ALooper_prepare ALooper_addFd ALooper_removeFd ALooper_pollOnce AConfiguration_new AConfiguration_fromAssetManager AConfiguration_getDensity AConfiguration_getUiModeNight AConfiguration_getLanguage AConfiguration_getCountry ANativeWindow_getWidth ANativeWindow_getHeight ANativeWindow_setBuffersGeometry AConfiguration_delete"
 
 # What the guest sees of the environment of the host. Not all of it, which can have secrets.
 const guest_variables = "HOME TMPDIR PATH LANG USER TEMP TMP"
@@ -957,7 +957,7 @@ fn bionic_call(state: int, name: text, v: bytes) -> int
     return with_errno(state, file_call(state, 269, -100, a, b, 0))
   if name == "realpath"
     return guest_real_path(state, a, b)
-  if name == "readlink"
+  if name == "readlink" or name == "socketpair"
     return with_errno(state, -38)
   if name == "rename"
     return with_errno(state, linux_call(state, 264, -100, a, -100, b))

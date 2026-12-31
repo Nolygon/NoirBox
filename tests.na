@@ -921,6 +921,8 @@ fn test_guest_folders()
   expect(load_at(out + 8) != load_at(out + 520))
   place(path, folder + "/none")
   expect(bionic_call(state, "realpath", words) == 0 and load_at(state + its_errno) == 2)
+  # Without a second process, an app keeps to one.
+  expect(bionic_call(state, "socketpair", words) == -1 and load_at(state + its_errno) == 38)
   end_folders(state)
   expect(load_at(state + its_folders) == 0)
   # `remove` takes files and empty folders.
