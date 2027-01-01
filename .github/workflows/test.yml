@@ -40,7 +40,7 @@ jobs:
       - run: build/noira.exe build main.na --out build/noirbox.exe
       - run: build/noirbox.exe --version
       - run: build/noirbox.exe platforms
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: noirbox
           path: build/noirbox.exe
