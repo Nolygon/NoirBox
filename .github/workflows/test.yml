@@ -27,14 +27,14 @@ jobs:
         with:
           path: build/noira.exe
           key: noira-${{ env.NOIRA_COMMIT }}
-      # Noira is private, so this needs the secret NOIRA_TOKEN. Only this step gets it, and nothing keeps it.
       - name: Get Noira
         if: steps.noira.outputs.cache-hit != 'true'
         env:
-          GH_TOKEN: ${{ secrets.NOIRA_TOKEN }}
+          # gh wants a token, also for what anyone can read.
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p build
-          git -c credential.helper= -c credential.helper='!gh auth git-credential' clone -q https://github.com/Nolygon/Noira build/Noira
+          git clone -q https://github.com/Nolygon/Noira build/Noira
           git -C build/Noira checkout -q "$NOIRA_COMMIT"
           version=$(sed -n 's/^version=//p' build/Noira/stage0 | tr -d '\r')
           mkdir -p build/Noira/build/stage0

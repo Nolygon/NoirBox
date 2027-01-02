@@ -10,7 +10,7 @@ use windows
 use apple
 use run_elf
 
-const noirbox_version = "0.0.12"
+const noirbox_version = "0.0.13"
 
 record Audit report="" findings:[AuditFinding]
 record NamedDex name="" dex:DexFile
