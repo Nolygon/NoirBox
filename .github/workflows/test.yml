@@ -27,12 +27,22 @@ jobs:
         with:
           path: build/noira.exe
           key: noira-${{ env.NOIRA_COMMIT }}
+      # Noira is private, so this needs the secret NOIRA_TOKEN. Only this step gets it, and nothing keeps it.
+      - name: Get Noira
+        if: steps.noira.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.NOIRA_TOKEN }}
+        run: |
+          mkdir -p build
+          git -c credential.helper= -c credential.helper='!gh auth git-credential' clone -q https://github.com/Nolygon/Noira build/Noira
+          git -C build/Noira checkout -q "$NOIRA_COMMIT"
+          version=$(sed -n 's/^version=//p' build/Noira/stage0 | tr -d '\r')
+          mkdir -p build/Noira/build/stage0
+          gh release download "compiler-v$version" --repo Nolygon/Noira --pattern noira.exe --output "build/Noira/build/stage0/noira-$version.exe"
+      # bootstrap.bat checks the SHA-256 of that old release before it runs it.
       - name: Build Noira
         if: steps.noira.outputs.cache-hit != 'true'
         run: |
-          mkdir -p build
-          git clone -q https://github.com/Nolygon/Noira build/Noira
-          git -C build/Noira checkout -q "$NOIRA_COMMIT"
           build/Noira/bootstrap.bat
           cp build/Noira/build/bootstrap/stage2.exe build/noira.exe
       - run: build/noira.exe check main.na

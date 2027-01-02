@@ -2,13 +2,13 @@
 
 A multi-platform compatibility runtime and toolkit written in Noira, in the spirit of Wine and Tinydroid. It is **not** a virtual machine or a container: it reads programs for other platforms and, over time, runs them on the host by providing what they expect from their system.
 
-Version 0.0.11 runs x86-64 Noira programs for Linux and Android on Windows, including live HTTPS browsing in Lorizon Browser. Their machine code runs inside the `noirbox` process. It also audits binaries and apps, and runs the int-only methods of Android DEX files.
+Version 0.0.12 runs x86-64 Noira programs for Linux and Android on Windows, including live HTTPS browsing in Lorizon Browser. Their machine code runs inside the `noirbox` process. It also audits binaries and apps, and runs the int-only methods of Android DEX files.
 
 **This is no sandbox.** A program that you run can do whatever you can on your system, so only run what you trust.
 
 ## Architecture
 
-| Layer | What it does | In 0.0.11 |
+| Layer | What it does | In 0.0.12 |
 |---|---|---|
 | Host Shell | the `noirbox` command on your system | yes |
 | Execution Engines | run guest code | native x86-64 on Windows, Dalvik interpreter for int methods |
